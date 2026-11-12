@@ -2,6 +2,7 @@
 
 mod claude;
 mod client;
+mod keys;
 mod model;
 mod pane;
 mod paths;
@@ -15,7 +16,9 @@ use clap::{Parser, Subcommand};
 use client::Conn;
 use model::{Layout, State};
 use paths::Paths;
-use protocol::{Direction, Request, Response};
+use protocol::{Direction, Event, PaneInfo, Request, Response};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -57,9 +60,25 @@ enum Cmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Run a command in a new pane; with --wait, print its output and exit with its code
+    Run {
+        #[arg(short = 'c', long, value_name = "DIR", conflicts_with = "split")]
+        cwd: Option<PathBuf>,
+        /// Open it as a split of PANE instead of a new tab
+        #[arg(long, value_name = "PANE")]
+        split: Option<String>,
+        #[arg(long, requires = "split")]
+        down: bool,
+        #[arg(short, long)]
+        wait: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Wait for a pane's process to exit, print its output and exit with its code
+    Wait { pane: String },
     /// Show a pane full-screen; detach with Ctrl-b d
     Attach { pane: Option<String> },
-    /// Type text into a pane
+    /// Type text into a pane ("-" reads it from stdin)
     Send {
         pane: String,
         text: String,
@@ -67,10 +86,28 @@ enum Cmd {
         #[arg(short, long)]
         enter: bool,
     },
+    /// Press named keys in a pane: Enter, Tab, Escape, Up, F5, C-c, M-x, S-Tab, a...
+    SendKey {
+        pane: String,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
     /// Print a pane's scrollback and screen as text
-    Capture { pane: String },
-    /// Close a pane and end its process
-    Kill { pane: String },
+    Capture {
+        pane: String,
+        /// Only the last N lines
+        #[arg(short = 'n', long, value_name = "N")]
+        lines: Option<usize>,
+    },
+    /// Stream events (panes created/exited, layout, titles, bells) until interrupted
+    Events {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close a pane, or every pane in a tab or workspace
+    Kill { id: String },
+    /// Rename a tab or workspace
+    Rename { id: String, name: String },
 }
 
 #[derive(Subcommand)]
@@ -105,56 +142,172 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     };
 
     let mut conn = Conn::connect(&paths)?;
-    let json = matches!(cmd, Cmd::Ls { json: true });
     let command = |c: Vec<String>| (!c.is_empty()).then_some(c);
-    let req = match cmd {
-        Cmd::Ls { .. } => Request::Ls,
-        Cmd::New { cwd, command: c } => {
-            let cwd = cwd.unwrap_or(std::env::current_dir()?);
-            Request::New {
-                cwd: std::fs::canonicalize(&cwd)?,
-                command: command(c),
+    let direction = |down| {
+        if down {
+            Direction::Down
+        } else {
+            Direction::Right
+        }
+    };
+    let here = |cwd: Option<PathBuf>| -> anyhow::Result<PathBuf> {
+        Ok(std::fs::canonicalize(
+            cwd.unwrap_or(std::env::current_dir()?),
+        )?)
+    };
+    match cmd {
+        Cmd::Ls { json } => {
+            let Response::Ls { state, panes } = conn.call(&Request::Ls)? else {
+                bail!("unexpected reply")
+            };
+            if json {
+                let out = serde_json::json!({ "workspaces": state.workspaces, "panes": panes });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print_tree(&state, &panes);
             }
+        }
+        Cmd::New { cwd, command: c } => {
+            let pane = created(conn.call(&Request::New {
+                cwd: here(cwd)?,
+                command: command(c),
+            })?)?;
+            println!("{pane}");
         }
         Cmd::Split {
             pane,
             down,
             command: c,
-        } => Request::Split {
-            pane,
-            direction: if down {
-                Direction::Down
+        } => {
+            let req = Request::Split {
+                pane,
+                direction: direction(down),
+                command: command(c),
+            };
+            println!("{}", created(conn.call(&req)?)?);
+        }
+        Cmd::Run {
+            cwd,
+            split,
+            down,
+            wait,
+            command: c,
+        } => {
+            let req = match split {
+                Some(pane) => Request::Split {
+                    pane,
+                    direction: direction(down),
+                    command: command(c),
+                },
+                None => Request::New {
+                    cwd: here(cwd)?,
+                    command: command(c),
+                },
+            };
+            let pane = created(conn.call(&req)?)?;
+            if wait {
+                wait_for(&mut conn, pane)?;
             } else {
-                Direction::Right
-            },
-            command: command(c),
-        },
+                println!("{pane}");
+            }
+        }
+        Cmd::Wait { pane } => wait_for(&mut conn, pane)?,
         Cmd::Send {
             pane,
             mut text,
             enter,
         } => {
+            if text == "-" {
+                text.clear();
+                std::io::stdin().read_to_string(&mut text)?;
+            }
             if enter {
                 text.push('\r');
             }
-            Request::Send { pane, text }
+            conn.call(&Request::Send { pane, text })?;
         }
-        Cmd::Capture { pane } => Request::Capture { pane },
-        Cmd::Kill { pane } => Request::Kill { pane },
-        Cmd::Server { .. } | Cmd::Attach { .. } => unreachable!(),
-    };
-    match conn.call(&req)? {
-        Response::Ok => {}
-        Response::Created { pane } => println!("{pane}"),
-        Response::Capture { text } => print!("{text}"),
-        Response::Ls { state } if json => println!("{}", serde_json::to_string_pretty(&state)?),
-        Response::Ls { state } => print_tree(&state),
-        other => bail!("unexpected reply from the m server: {other:?}"),
+        Cmd::SendKey { pane, keys } => {
+            conn.call(&Request::SendKeys { pane, keys })?;
+        }
+        Cmd::Capture { pane, lines } => {
+            let Response::Capture { text } = conn.call(&Request::Capture { pane })? else {
+                bail!("unexpected reply")
+            };
+            print!("{}", tail(&text, lines));
+        }
+        Cmd::Events { json } => {
+            conn.call(&Request::Events)?;
+            while let Some(resp) = conn.recv()? {
+                let Response::Event(event) = resp else {
+                    continue;
+                };
+                if json {
+                    println!("{}", serde_json::to_string(&event)?);
+                } else {
+                    println!("{}", describe(&event));
+                }
+            }
+        }
+        Cmd::Kill { id } => {
+            conn.call(&Request::Kill { id })?;
+        }
+        Cmd::Rename { id, name } => {
+            conn.call(&Request::Rename { id, name })?;
+        }
+        Cmd::Server { .. } | Cmd::Attach { .. } => unreachable!("handled above"),
     }
     Ok(())
 }
 
-fn print_tree(state: &State) {
+fn created(resp: Response) -> anyhow::Result<String> {
+    match resp {
+        Response::Created { pane } => Ok(pane),
+        other => bail!("unexpected reply from the m server: {other:?}"),
+    }
+}
+
+/// Block until the pane exits, print what it left on screen, and exit with its code.
+fn wait_for(conn: &mut Conn, pane: String) -> anyhow::Result<()> {
+    let Response::Exited { code, text, .. } = conn.call(&Request::Wait { pane })? else {
+        bail!("unexpected reply from the m server")
+    };
+    print!("{}", tail(&text, None));
+    std::io::stdout().flush()?;
+    std::process::exit(match code {
+        Some(code) => code,
+        None => {
+            eprintln!("m: killed by a signal");
+            1
+        }
+    });
+}
+
+/// Drop trailing blank lines (the unused part of the screen), then keep the last `n`.
+fn tail(text: &str, n: Option<usize>) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let start = n.map_or(0, |n| lines.len().saturating_sub(n));
+    let mut out = lines[start..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn describe(event: &Event) -> String {
+    match event {
+        Event::PaneCreated { pane } => format!("{pane} created"),
+        Event::PaneExited {
+            pane,
+            code: Some(code),
+        } => format!("{pane} exited with {code}"),
+        Event::PaneExited { pane, code: None } => format!("{pane} killed"),
+        Event::LayoutChanged => "layout changed".into(),
+        Event::TitleChanged { pane, title } => format!("{pane} title: {title}"),
+        Event::Bell { pane } => format!("{pane} bell"),
+    }
+}
+
+fn print_tree(state: &State, live: &BTreeMap<String, PaneInfo>) {
     if state.workspaces.is_empty() {
         println!("no panes; `m` or `m new` starts one");
     }
@@ -162,16 +315,27 @@ fn print_tree(state: &State) {
         println!("{} {}  {}", w.id, w.name, w.root.display());
         for t in &w.tabs {
             println!("  {} {}", t.id, t.name);
-            print_layout(&t.layout, 4);
+            print_layout(&t.layout, 4, live);
         }
     }
 }
 
-fn print_layout(layout: &Layout, indent: usize) {
+fn print_layout(layout: &Layout, indent: usize, live: &BTreeMap<String, PaneInfo>) {
     match layout {
         Layout::Pane(p) => {
             let what = p.command.as_ref().map_or("shell".into(), |c| c.join(" "));
-            println!("{:indent$}{} {}  {}", "", p.id, what, p.cwd.display());
+            let title = live
+                .get(&p.id)
+                .map(|i| i.title.as_str())
+                .filter(|t| !t.is_empty());
+            let title = title.map(|t| format!("  \"{t}\"")).unwrap_or_default();
+            println!(
+                "{:indent$}{} {}  {}{title}",
+                "",
+                p.id,
+                what,
+                p.cwd.display()
+            );
         }
         Layout::Split {
             direction,
@@ -180,8 +344,8 @@ fn print_layout(layout: &Layout, indent: usize) {
             ..
         } => {
             println!("{:indent$}split {direction:?}", "");
-            print_layout(first, indent + 2);
-            print_layout(second, indent + 2);
+            print_layout(first, indent + 2, live);
+            print_layout(second, indent + 2, live);
         }
     }
 }

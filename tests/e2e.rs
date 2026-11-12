@@ -1,5 +1,6 @@
 //! End-to-end: start a real server in a private socket/state dir and drive it through the CLI.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -20,7 +21,17 @@ impl Env {
     }
 
     fn m(&self, args: &[&str]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_m"))
+        let out = self.m_raw(args);
+        assert!(
+            out.status.success(),
+            "m {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn m_raw(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_m"))
             .args(args)
             .env("M_SOCKET", self.dir.join("m.sock"))
             .env("M_STATE_DIR", self.dir.join("state"))
@@ -35,13 +46,21 @@ impl Env {
             )
             .env("SHELL", "/bin/sh")
             .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "m {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
+            .unwrap()
+    }
+
+    /// Speak the socket protocol directly, as any client may.
+    fn connect(
+        &self,
+    ) -> (
+        std::os::unix::net::UnixStream,
+        BufReader<std::os::unix::net::UnixStream>,
+    ) {
+        self.m(&["ls"]); // make sure the server is up
+        let s = std::os::unix::net::UnixStream::connect(self.dir.join("m.sock")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let r = BufReader::new(s.try_clone().unwrap());
+        (s, r)
     }
 
     fn server_pid(&self) -> i32 {
@@ -192,4 +211,136 @@ fn claude_panes_resume_their_session() {
     env.state();
     let resumed = format!("args: --model opus --resume {session}");
     wait_until("resume", || env.m(&["capture", &p]).contains(&resumed));
+}
+
+#[test]
+fn run_wait_prints_output_and_exits_with_the_code() {
+    let env = Env::new("run");
+    let out = env.m_raw(&["run", "--wait", "--", "sh", "-c", "seq 1 300; exit 3"]);
+    assert_eq!(out.status.code(), Some(3));
+    let text = String::from_utf8(out.stdout).unwrap();
+    // Nothing lost at either end, even though the process exits right after writing.
+    assert!(
+        text.starts_with("1\n2\n") && text.ends_with("\n300\n"),
+        "{text}"
+    );
+
+    // A big burst right before exit: the final capture must include the very last line.
+    let out = env.m_raw(&["run", "--wait", "--", "seq", "1", "100000"]);
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .ends_with("\n100000\n")
+    );
+
+    // `wait` on a pane that already finished still gets its result.
+    let p = env
+        .m(&["run", "--", "sh", "-c", "echo quick"])
+        .trim()
+        .to_owned();
+    std::thread::sleep(Duration::from_millis(500));
+    let out = env.m_raw(&["wait", &p]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "quick\n");
+}
+
+#[test]
+fn send_key_interrupts_and_capture_tails() {
+    let env = Env::new("keys");
+    let work = env.dir.join("work");
+    let p = env
+        .m(&["new", "-c", work.to_str().unwrap()])
+        .trim()
+        .to_owned();
+    env.m(&["send", &p, "sleep 600", "--enter"]);
+    std::thread::sleep(Duration::from_millis(300));
+    env.m(&["send-key", &p, "C-c"]);
+    env.m(&["send", &p, "echo after-interrupt", "--enter"]);
+    wait_until("the shell to come back", || {
+        env.m(&["capture", &p, "-n", "2"])
+            .contains("after-interrupt")
+    });
+    assert!(env.m_raw(&["send-key", &p, "NoSuchKey"]).status.code() == Some(1));
+}
+
+#[test]
+fn events_stream_over_the_socket() {
+    let env = Env::new("events");
+    let (mut s, mut r) = env.connect();
+    s.write_all(b"{\"type\":\"events\"}\n").unwrap();
+    let mut next = || {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    assert_eq!(next()["type"], "ok");
+
+    let p = env
+        .m(&["run", "--", "sh", "-c", "exit 7"])
+        .trim()
+        .to_owned();
+    let mut seen = vec![];
+    while !seen
+        .iter()
+        .any(|e: &serde_json::Value| e["event"] == "pane_exited")
+    {
+        let msg = next();
+        assert_eq!(msg["type"], "event");
+        seen.push(msg);
+    }
+    let kinds: Vec<_> = seen
+        .iter()
+        .map(|e| e["event"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds[..2], ["pane_created", "layout_changed"]);
+    assert!(kinds.contains(&"layout_changed".into()));
+    let exit = seen.last().unwrap();
+    assert_eq!(
+        (exit["pane"].as_str(), exit["code"].as_i64()),
+        (Some(p.as_str()), Some(7))
+    );
+}
+
+#[test]
+fn tabs_and_workspaces_rename_and_close() {
+    let env = Env::new("tabs");
+    let work = env.dir.join("work");
+    let w = work.to_str().unwrap();
+    env.m(&["new", "-c", w]);
+    env.m(&["new", "-c", w]);
+    let state = env.state();
+    let ws = &state["workspaces"][0];
+    let (ws_id, tab2) = (
+        ws["id"].as_str().unwrap(),
+        ws["tabs"][1]["id"].as_str().unwrap(),
+    );
+
+    env.m(&["rename", tab2, "logs"]);
+    env.m(&["rename", ws_id, "api"]);
+    let state = env.state();
+    assert_eq!(state["workspaces"][0]["name"], "api");
+    assert_eq!(state["workspaces"][0]["tabs"][1]["name"], "logs");
+
+    env.m(&["kill", tab2]);
+    assert_eq!(pane_ids(&env.state()).len(), 1);
+    env.m(&["kill", ws_id]);
+    assert!(env.state()["workspaces"].as_array().unwrap().is_empty());
+    assert!(env.m_raw(&["kill", "w999"]).status.code() == Some(1));
+}
+
+#[test]
+fn other_commands_come_back_as_shells() {
+    let env = Env::new("cmd");
+    let work = env.dir.join("work");
+    let p = env
+        .m(&["new", "-c", work.to_str().unwrap(), "--", "sleep", "600"])
+        .trim()
+        .to_owned();
+    env.crash_server();
+    let state = env.state();
+    assert!(state["workspaces"][0]["tabs"][0]["layout"]["command"].is_null());
+    env.m(&["send", &p, "echo i-am-a-shell", "--enter"]);
+    wait_until("a shell", || {
+        env.m(&["capture", &p]).contains("i-am-a-shell")
+    });
 }

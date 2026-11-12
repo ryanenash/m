@@ -4,8 +4,9 @@
 //! screen, and everything else talks to it through a channel. Two helper threads feed that
 //! channel: one reads PTY output, one waits for the process to exit.
 
+use crate::keys::KeySpec;
 use crate::protocol::Response;
-use crate::screen::{GhosttyScreen, Screen};
+use crate::screen::{GhosttyScreen, Screen, ScreenEvent};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -18,16 +19,38 @@ use std::time::{Duration, Instant};
 /// one redraw instead of hundreds.
 const FRAME_DELAY: Duration = Duration::from_millis(8);
 
+/// After the process exits, how long to wait for more output before giving up on EOF. Bounded
+/// because a background job can hold the PTY open long after the main process is gone.
+/// Counted from the last message, so a queued backlog is always fed in full.
+const DRAIN_LIMIT: Duration = Duration::from_millis(300);
+
 pub enum PaneMsg {
     Output(Vec<u8>),
+    /// Nothing more will come from the PTY.
+    Eof,
     Input(Vec<u8>),
+    Keys(Vec<KeySpec>),
     Resize(u16, u16),
     /// Start streaming frames to a client. It gets a full frame first.
     Subscribe(u64, Sender<Response>),
     Unsubscribe(u64),
     Capture(Sender<String>),
-    Exited,
+    /// The exit code, or None when a signal ended the process.
+    Exited(Option<i32>),
 }
+
+/// What a pane tells the server about itself.
+pub enum PaneEvent {
+    Title(String),
+    Bell,
+    /// The process ended. `text` is the final scrollback and screen.
+    Exited {
+        code: Option<i32>,
+        text: String,
+    },
+}
+
+pub type NotifyFn = Box<dyn Fn(PaneEvent) + Send>;
 
 pub struct PaneHandle {
     pub tx: Sender<PaneMsg>,
@@ -51,7 +74,7 @@ pub struct Launch {
     pub rows: u16,
 }
 
-pub fn spawn(l: Launch, on_exit: impl FnOnce() + Send + 'static) -> anyhow::Result<PaneHandle> {
+pub fn spawn(l: Launch, notify: NotifyFn) -> anyhow::Result<PaneHandle> {
     let size = PtySize {
         rows: l.rows,
         cols: l.cols,
@@ -95,21 +118,25 @@ pub fn spawn(l: Launch, on_exit: impl FnOnce() + Send + 'static) -> anyhow::Resu
             // Ends with EIO once the last process holding the PTY exits.
             while let Ok(n @ 1..) = reader.read(&mut buf) {
                 if out.send(PaneMsg::Output(buf[..n].to_vec())).is_err() {
-                    break;
+                    return;
                 }
             }
+            let _ = out.send(PaneMsg::Eof);
         })?;
     let done = tx.clone();
     std::thread::Builder::new()
         .name(format!("{}-wait", l.id))
         .spawn(move || {
-            let _ = child.wait();
-            let _ = done.send(PaneMsg::Exited);
+            let code = match child.wait() {
+                Ok(status) if status.signal().is_none() => Some(status.exit_code() as i32),
+                _ => None,
+            };
+            let _ = done.send(PaneMsg::Exited(code));
         })?;
     let (id, cols, rows) = (l.id, l.cols, l.rows);
     std::thread::Builder::new()
         .name(id.clone())
-        .spawn(move || run(&id, pty.master, writer, cols, rows, rx, on_exit))?;
+        .spawn(move || run(&id, pty.master, writer, cols, rows, rx, notify))?;
     Ok(PaneHandle { tx, pid, killer })
 }
 
@@ -120,16 +147,22 @@ fn run(
     cols: u16,
     rows: u16,
     rx: Receiver<PaneMsg>,
-    on_exit: impl FnOnce(),
+    notify: NotifyFn,
 ) {
-    // Shared with the screen, which writes replies to terminal queries into the PTY.
+    // Both shared with the screen, which writes replies to terminal queries into the PTY and
+    // reports title changes and bells.
     let writer = Rc::new(RefCell::new(writer));
-    let replies = writer.clone();
+    let notify = Rc::new(notify);
+    let (replies, screen_notify) = (writer.clone(), notify.clone());
     let mut screen = match GhosttyScreen::new(
         cols,
         rows,
-        Box::new(move |data| {
-            let _ = replies.borrow_mut().write_all(data);
+        Box::new(move |event| match event {
+            ScreenEvent::Reply(data) => {
+                let _ = replies.borrow_mut().write_all(data);
+            }
+            ScreenEvent::Title(t) => screen_notify(PaneEvent::Title(t)),
+            ScreenEvent::Bell => screen_notify(PaneEvent::Bell),
         }),
     ) {
         Ok(s) => s,
@@ -141,26 +174,48 @@ fn run(
     let mut subs: Vec<(u64, Sender<Response>)> = vec![];
     let mut frame_due: Option<Instant> = None;
     let mut full_due = false;
+    let mut eof = false;
+    // Set once the process has exited: its code, and when to stop waiting for output.
+    let mut exited: Option<(Option<i32>, Instant)> = None;
 
     loop {
-        let msg = match frame_due {
+        if let Some((code, _)) = exited
+            && eof
+        {
+            return finish(&subs, &notify, &screen, code);
+        }
+        let deadline = frame_due.into_iter().chain(exited.map(|(_, d)| d)).min();
+        let msg = match deadline {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(due) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
         };
         let msg = match msg {
             Ok(m) => m,
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(f) = screen.frame(full_due) {
-                    subs.retain(|(_, tx)| tx.send(Response::Frame(f.clone())).is_ok());
+                // Exited, and the PTY has been quiet for a while without reaching EOF.
+                if let Some((code, until)) = exited
+                    && until <= Instant::now()
+                {
+                    return finish(&subs, &notify, &screen, code);
                 }
-                (frame_due, full_due) = (None, false);
+                if frame_due.is_some_and(|d| d <= Instant::now()) {
+                    if let Some(f) = screen.frame(full_due) {
+                        subs.retain(|(_, tx)| tx.send(Response::Frame(f.clone())).is_ok());
+                    }
+                    (frame_due, full_due) = (None, false);
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match msg {
             PaneMsg::Output(bytes) => screen.feed(&bytes),
+            PaneMsg::Eof => eof = true,
             PaneMsg::Input(bytes) => {
+                let _ = writer.borrow_mut().write_all(&bytes);
+            }
+            PaneMsg::Keys(keys) => {
+                let bytes: Vec<u8> = keys.iter().flat_map(|k| screen.encode_key(k)).collect();
                 let _ = writer.borrow_mut().write_all(&bytes);
             }
             PaneMsg::Resize(cols, rows) => {
@@ -188,18 +243,30 @@ fn run(
             PaneMsg::Capture(reply) => {
                 let _ = reply.send(screen.text());
             }
-            PaneMsg::Exited => {
-                for (_, tx) in &subs {
-                    let _ = tx.send(Response::Detached {
-                        reason: "pane exited".into(),
-                    });
-                }
-                on_exit();
-                return;
-            }
+            PaneMsg::Exited(code) => exited = Some((code, Instant::now())),
+        }
+        if let Some((code, _)) = exited {
+            exited = Some((code, Instant::now() + DRAIN_LIMIT));
         }
         if !subs.is_empty() && frame_due.is_none() {
             frame_due = Some(Instant::now() + FRAME_DELAY);
         }
     }
+}
+
+fn finish(
+    subs: &[(u64, Sender<Response>)],
+    notify: &NotifyFn,
+    screen: &impl Screen,
+    code: Option<i32>,
+) {
+    for (_, tx) in subs {
+        let _ = tx.send(Response::Detached {
+            reason: "pane exited".into(),
+        });
+    }
+    notify(PaneEvent::Exited {
+        code,
+        text: screen.text(),
+    });
 }

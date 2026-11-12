@@ -3,13 +3,17 @@
 //! libghostty-vt is pre-1.0, so the rest of `m` talks to this small trait and only this file
 //! knows the libghostty API. Swapping or upgrading the backend means touching one file.
 
+use crate::keys::{KeyCode, KeySpec, Named};
 use crate::protocol::{Frame, Line, Modes, Run};
 use libghostty_vt::fmt::{Format, Formatter};
+use libghostty_vt::key::{self, Key, Mods};
 use libghostty_vt::mode::Mode;
 use libghostty_vt::render::{CellIterator, Dirty, RowIterator};
 use libghostty_vt::screen::CellWide;
 use libghostty_vt::style::{StyleColor, Underline};
 use libghostty_vt::{RenderState, Terminal};
+
+const SCROLLBACK_BYTES: usize = 10_000_000;
 
 pub trait Screen {
     /// Feed bytes read from the PTY.
@@ -20,12 +24,20 @@ pub trait Screen {
     fn frame(&mut self, full: bool) -> Option<Frame>;
     /// Scrollback plus screen as plain text.
     fn text(&self) -> String;
+    /// The bytes this key sends, given the modes the app has set.
+    fn encode_key(&mut self, key: &KeySpec) -> Vec<u8>;
 }
 
-/// Replies the terminal must send back to the program (cursor position reports, device
-/// attributes and so on). The server answers these, not the user's terminal, because
-/// the pane may have no client attached at all.
-pub type ReplyFn = Box<dyn FnMut(&[u8])>;
+pub enum ScreenEvent<'a> {
+    /// A reply the terminal must send back to the program (cursor position report, device
+    /// attributes and so on). The server answers these, not the user's terminal, because
+    /// the pane may have no client attached at all.
+    Reply(&'a [u8]),
+    Title(String),
+    Bell,
+}
+
+pub type EventFn = Box<dyn FnMut(ScreenEvent<'_>)>;
 
 pub struct GhosttyScreen {
     // Field order matters: the render objects must drop before the terminal they read.
@@ -33,18 +45,66 @@ pub struct GhosttyScreen {
     rows_it: RowIterator<'static>,
     cells_it: CellIterator<'static>,
     term: Terminal<'static, 'static>,
+    keys: key::Encoder<'static>,
 }
 
 impl GhosttyScreen {
-    pub fn new(cols: u16, rows: u16, mut reply: ReplyFn) -> anyhow::Result<Self> {
+    pub fn new(cols: u16, rows: u16, events: EventFn) -> anyhow::Result<Self> {
         let mut term = Terminal::new(cols, rows)?;
-        term.on_pty_write(move |_term, data| reply(data))?;
+        // libghostty's own default keeps under a thousand lines; match the Ghostty app instead.
+        term.set_scrollback_max_bytes(Some(SCROLLBACK_BYTES))?;
+        // Three callbacks share one sink; they all run on this thread, inside `vt_write`.
+        let events = std::rc::Rc::new(std::cell::RefCell::new(events));
+        let (on_reply, on_title, on_bell) = (events.clone(), events.clone(), events);
+        term.on_pty_write(move |_term, data| on_reply.borrow_mut()(ScreenEvent::Reply(data)))?;
+        term.on_title_changed(move |term| {
+            let title = String::from_utf8_lossy(term.title().unwrap_or_default()).into_owned();
+            on_title.borrow_mut()(ScreenEvent::Title(title));
+        })?;
+        term.on_bell(move |_term| on_bell.borrow_mut()(ScreenEvent::Bell))?;
         Ok(GhosttyScreen {
             render: RenderState::new()?,
             rows_it: RowIterator::new()?,
             cells_it: CellIterator::new()?,
             term,
+            keys: key::Encoder::new()?,
         })
+    }
+
+    fn try_encode_key(&mut self, spec: &KeySpec) -> anyhow::Result<Vec<u8>> {
+        let mut mods = Mods::empty();
+        mods.set(Mods::CTRL, spec.ctrl);
+        mods.set(Mods::ALT, spec.alt);
+        mods.set(Mods::SHIFT, spec.shift);
+        let mut ev = key::Event::new()?;
+        ev.set_action(key::Action::Press);
+        match spec.code {
+            KeyCode::Named(n) => {
+                ev.set_key(named_key(n));
+                if n == Named::Space {
+                    ev.set_utf8(Some(" "));
+                }
+            }
+            KeyCode::Char(c) => {
+                let base = c.to_ascii_lowercase();
+                ev.set_key(char_key(base));
+                ev.set_unshifted_codepoint(base);
+                if c.is_ascii_uppercase() {
+                    // The text already carries the shift; tell the encoder it was used up.
+                    mods |= Mods::SHIFT;
+                    ev.set_consumed_mods(Mods::SHIFT);
+                }
+                if !c.is_control() {
+                    ev.set_utf8(Some(c.to_string()));
+                }
+            }
+        }
+        ev.set_mods(mods);
+        let mut out = vec![];
+        self.keys
+            .set_options_from_terminal(&self.term)
+            .encode_to_vec(&ev, &mut out)?;
+        Ok(out)
     }
 
     fn modes(&self) -> Modes {
@@ -152,6 +212,61 @@ impl Screen for GhosttyScreen {
         });
         fmt.unwrap_or_else(|e| format!("capture failed: {e}\n"))
     }
+
+    fn encode_key(&mut self, key: &KeySpec) -> Vec<u8> {
+        self.try_encode_key(key).unwrap_or_else(|e| {
+            eprintln!("cannot encode {key:?}: {e}");
+            vec![]
+        })
+    }
+}
+
+fn named_key(n: Named) -> Key {
+    match n {
+        Named::Enter => Key::Enter,
+        Named::Tab => Key::Tab,
+        Named::Escape => Key::Escape,
+        Named::Space => Key::Space,
+        Named::Backspace => Key::Backspace,
+        Named::Delete => Key::Delete,
+        Named::Insert => Key::Insert,
+        Named::Home => Key::Home,
+        Named::End => Key::End,
+        Named::PageUp => Key::PageUp,
+        Named::PageDown => Key::PageDown,
+        Named::Up => Key::ArrowUp,
+        Named::Down => Key::ArrowDown,
+        Named::Left => Key::ArrowLeft,
+        Named::Right => Key::ArrowRight,
+        Named::F(n) => offset(Key::F1, n - 1),
+    }
+}
+
+/// The US-layout physical key for an unshifted character. The encoder derives Ctrl and Alt
+/// sequences from this, not from the text.
+fn char_key(c: char) -> Key {
+    match c {
+        'a'..='z' => offset(Key::A, c as u8 - b'a'),
+        '0'..='9' => offset(Key::Digit0, c as u8 - b'0'),
+        ' ' => Key::Space,
+        '-' => Key::Minus,
+        '=' => Key::Equal,
+        '[' => Key::BracketLeft,
+        ']' => Key::BracketRight,
+        '\\' => Key::Backslash,
+        ';' => Key::Semicolon,
+        '\'' => Key::Quote,
+        ',' => Key::Comma,
+        '.' => Key::Period,
+        '/' => Key::Slash,
+        '`' => Key::Backquote,
+        _ => Key::Unidentified,
+    }
+}
+
+/// Letters, digits and F-keys are contiguous in libghostty's key enum.
+fn offset(first: Key, n: u8) -> Key {
+    Key::try_from(first as i32 + i32::from(n)).unwrap_or(Key::Unidentified)
 }
 
 /// SGR parameters for a cell style, keeping palette colours as indices so the user's
@@ -268,7 +383,11 @@ mod tests {
         let mut s = GhosttyScreen::new(
             10,
             5,
-            Box::new(move |d| r.borrow_mut().extend_from_slice(d)),
+            Box::new(move |e| {
+                if let ScreenEvent::Reply(d) = e {
+                    r.borrow_mut().extend_from_slice(d)
+                }
+            }),
         )
         .unwrap();
         s.feed(b"\x1b[3;4H\x1b[6n");
@@ -281,5 +400,70 @@ mod tests {
         s.feed(b"\x1b[?1h\x1b[?2004h");
         let m = s.frame(true).unwrap().modes;
         assert!(m.app_cursor && m.bracketed_paste && !m.focus_events);
+    }
+
+    fn keys(s: &mut GhosttyScreen, spec: &str) -> Vec<u8> {
+        s.encode_key(&crate::keys::parse(spec).unwrap())
+    }
+
+    #[test]
+    fn keys_follow_the_apps_modes() {
+        let mut s = screen(10, 2);
+        assert_eq!(keys(&mut s, "Enter"), b"\r");
+        assert_eq!(keys(&mut s, "C-c"), b"\x03");
+        assert_eq!(keys(&mut s, "M-x"), b"\x1bx");
+        assert_eq!(keys(&mut s, "A"), b"A");
+        assert_eq!(keys(&mut s, "Space"), b" ");
+        assert_eq!(keys(&mut s, "Up"), b"\x1b[A");
+        assert_eq!(keys(&mut s, "F5"), b"\x1b[15~");
+        s.feed(b"\x1b[?1h"); // application cursor keys, as vim sets
+        assert_eq!(keys(&mut s, "Up"), b"\x1bOA");
+        s.feed(b"\x1b[>1u"); // kitty keyboard: disambiguate, as Claude Code sets
+        assert_eq!(keys(&mut s, "Escape"), b"\x1b[27u");
+    }
+
+    #[test]
+    fn reports_title_and_bell() {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let r = seen.clone();
+        let mut s = GhosttyScreen::new(
+            10,
+            2,
+            Box::new(move |e| match e {
+                ScreenEvent::Title(t) => r.borrow_mut().push(t),
+                ScreenEvent::Bell => r.borrow_mut().push("bell".into()),
+                ScreenEvent::Reply(_) => {}
+            }),
+        )
+        .unwrap();
+        s.feed(b"\x1b]2;hello\x07\x07");
+        assert_eq!(*seen.borrow(), ["hello", "bell"]);
+    }
+}
+/// `cargo test --bin m feed_throughput -- --ignored --nocapture` (PROBE_N lines, default 20k).
+/// A debug-mode libghostty once made this take minutes; see the profile note in Cargo.toml.
+#[cfg(test)]
+mod bench {
+    use super::{GhosttyScreen, Screen};
+
+    #[test]
+    #[ignore]
+    fn feed_throughput() {
+        let n: usize = std::env::var("PROBE_N").map_or(20_000, |v| v.parse().unwrap());
+        let mut s = GhosttyScreen::new(80, 24, Box::new(|_| {})).unwrap();
+        let data: String = (1..=n).map(|i| format!("{i}\r\n")).collect();
+        let t = std::time::Instant::now();
+        for chunk in data.as_bytes().chunks(4096) {
+            s.feed(chunk);
+        }
+        eprintln!("fed {} bytes in {:?}", data.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let text = s.text();
+        eprintln!(
+            "text() in {:?}: {} lines kept",
+            t.elapsed(),
+            text.lines().count()
+        );
+        assert_eq!(text.trim_end().lines().last(), Some(n.to_string().as_str()));
     }
 }

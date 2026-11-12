@@ -30,5 +30,16 @@ Ubuntu 24.04 x86_64. Remove an entry once it has been checked for real.
   resumes the old conversation.
 - **State file from a future version:** an unreadable `state.json` is moved to `state.json.bad` and the
   server starts empty. Verified only by reading the code.
-- **Long-running load:** many panes, heavy output, a stuck client (frames queue without bound per
-  client).
+- **Long-running load:** many panes, or a stuck client. Frames and events queue without bound per
+  client. Single-pane throughput is measured: about 58 MB/s feed (`feed_throughput` bench).
+- **`send-key` beyond the unit-tested set:** modifier combinations on named keys under the kitty
+  keyboard protocol (e.g. `C-S-Up`). Non-ASCII characters are sent as text with no physical key.
+  Keys are assumed to be a US layout.
+- **`run --wait` / `wait` output** is the pane's final scrollback plus screen, capped by the 10 MB
+  scrollback (about 13k lines at 80 columns). Older output is dropped, not an error. Programs that
+  redraw (progress bars, TUIs) return their last screen, not a log.
+- **Drain at exit:** if a background job keeps the PTY open, `run --wait` returns 300 ms after the
+  output goes quiet. Only reasoned about, not tested.
+- **Title events are noisy:** Claude animates its title with a spinner, so `events` sees several
+  `title_changed` per second while it works. Agent state (milestone 4) is meant to be the real signal.
+- **Several `m events` / `m wait` clients at once**, and a client that disconnects mid-wait.

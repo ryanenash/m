@@ -164,6 +164,41 @@ impl State {
         true
     }
 
+    /// The panes inside a pane, tab or workspace id. None if no such id.
+    pub fn panes_under(&self, id: &str) -> Option<Vec<String>> {
+        let ids = |tabs: &[Tab]| -> Vec<String> {
+            tabs.iter()
+                .flat_map(|t| t.layout.panes())
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        if let Some(w) = self.workspaces.iter().find(|w| w.id == id) {
+            return Some(ids(&w.tabs));
+        }
+        let tabs = self.workspaces.iter().flat_map(|w| &w.tabs);
+        if let Some(t) = tabs.clone().find(|t| t.id == id) {
+            return Some(ids(std::slice::from_ref(t)));
+        }
+        tabs.flat_map(|t| t.layout.panes())
+            .any(|p| p.id == id)
+            .then(|| vec![id.to_owned()])
+    }
+
+    /// Rename a tab or workspace. False if no such id.
+    pub fn rename(&mut self, id: &str, name: &str) -> bool {
+        for w in &mut self.workspaces {
+            if w.id == id {
+                w.name = name.into();
+                return true;
+            }
+            if let Some(t) = w.tabs.iter_mut().find(|t| t.id == id) {
+                t.name = name.into();
+                return true;
+            }
+        }
+        false
+    }
+
     /// Add a tab to the workspace rooted at `root`, creating the workspace if needed.
     pub fn add_tab(&mut self, root: &Path, pane: PaneSpec) {
         let tab_id = self.alloc_id("t");
@@ -260,6 +295,26 @@ mod tests {
         assert!(matches!(s.workspaces[0].tabs[0].layout, Layout::Pane(_)));
         s.remove_pane("p3");
         assert!(s.workspaces.is_empty());
+    }
+
+    #[test]
+    fn ids_resolve_to_their_panes() {
+        let mut s = State::default();
+        s.add_tab(Path::new("/a"), pane("p1")); // creates t1, w2
+        s.add_tab(Path::new("/a"), pane("p2")); // t3
+        assert_eq!(s.panes_under("w2").unwrap(), ["p1", "p2"]);
+        assert_eq!(s.panes_under("t3").unwrap(), ["p2"]);
+        assert_eq!(s.panes_under("p1").unwrap(), ["p1"]);
+        assert!(s.panes_under("x9").is_none());
+        assert!(s.rename("t3", "logs") && s.rename("w2", "api"));
+        assert!(!s.rename("p1", "nope"));
+        assert_eq!(
+            (
+                s.workspaces[0].name.as_str(),
+                s.workspaces[0].tabs[1].name.as_str()
+            ),
+            ("api", "logs")
+        );
     }
 
     #[test]

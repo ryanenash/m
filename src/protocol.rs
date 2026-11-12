@@ -5,6 +5,7 @@
 
 use crate::model::State;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -31,13 +32,30 @@ pub enum Request {
         direction: Direction,
         command: Option<Vec<String>>,
     },
+    /// Close a pane, or every pane in a tab or workspace.
     Kill {
-        pane: String,
+        id: String,
+    },
+    /// Rename a tab or workspace.
+    Rename {
+        id: String,
+        name: String,
     },
     Send {
         pane: String,
         text: String,
     },
+    /// Named keys (`Enter`, `C-c`, `Up`), encoded the way the app in the pane expects.
+    SendKeys {
+        pane: String,
+        keys: Vec<String>,
+    },
+    /// Reply with `Exited` once the pane's process ends.
+    Wait {
+        pane: String,
+    },
+    /// Turn this connection into a stream of `Event`s.
+    Events,
     Capture {
         pane: String,
     },
@@ -65,13 +83,62 @@ pub enum Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Ok,
-    Error { message: String },
-    Ls { state: State },
-    Created { pane: String },
-    Capture { text: String },
-    Attached { pane: String },
+    Error {
+        message: String,
+    },
+    Ls {
+        state: State,
+        /// Runtime facts about each live pane, keyed by pane id.
+        panes: BTreeMap<String, PaneInfo>,
+    },
+    Created {
+        pane: String,
+    },
+    Exited {
+        pane: String,
+        code: Option<i32>,
+        text: String,
+    },
+    Event(Event),
+    Capture {
+        text: String,
+    },
+    Attached {
+        pane: String,
+    },
     Frame(Frame),
-    Detached { reason: String },
+    Detached {
+        reason: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PaneInfo {
+    pub pid: Option<u32>,
+    pub title: String,
+}
+
+/// Things that happen without a client asking, for `m events`. Agent state joins in milestone 4.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    PaneCreated {
+        pane: String,
+    },
+    /// `code` is None when a signal ended the process (including `m kill`).
+    PaneExited {
+        pane: String,
+        code: Option<i32>,
+    },
+    /// Panes, tabs or workspaces were added, removed, split or renamed.
+    LayoutChanged,
+    TitleChanged {
+        pane: String,
+        title: String,
+    },
+    Bell {
+        pane: String,
+    },
 }
 
 /// Screen contents for an attached client. Rows not listed are unchanged since the last frame.
