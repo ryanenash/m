@@ -89,3 +89,19 @@ agent that checks the probe reply byte for byte.
 - **Notification noise:** every `working → done` notifies, including for the pane you are looking at.
   No "don't notify for the focused pane" rule yet.
 
+
+## Agent skill (milestone 5)
+
+Covered: a real Claude Code (isolated: no MCP, project and local settings only) with the skill
+installed via `m skill setup --project` loaded it on its own and ran `m run --wait -- seq 1 3` in a
+new pane. `m wait --agent` followed that turn to `done`. Install, refresh and refusing to clobber
+are unit-tested; `wait --agent` is tested end to end against a stand-in agent.
+
+- **`m skill setup` into the real `~/.claude`:** deliberately not run on this box, because it is
+  shared by every lane. Only the `--project` and `$CLAUDE_CONFIG_DIR` paths have run.
+- **An agent coordinating other agents with the skill** (new → send → `wait --agent` → capture):
+  each step is tested, but no real Claude has run the whole loop, to save tokens.
+- **Permission prompts for `m` commands:** the run above was in auto mode, which allowed `m`. In
+  default mode Claude asks before each `m` call. Not tried.
+- **The skill's rules** (don't answer another agent's permission prompt, don't touch the user's
+  panes, never `m server stop`) are only instructions; nothing enforces them.

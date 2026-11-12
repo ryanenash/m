@@ -13,6 +13,7 @@ mod procinfo;
 mod protocol;
 mod screen;
 mod server;
+mod skill;
 mod tui;
 
 use anyhow::bail;
@@ -79,7 +80,16 @@ enum Cmd {
         command: Vec<String>,
     },
     /// Wait for a pane's process to exit, print its output and exit with its code
-    Wait { pane: String },
+    Wait {
+        pane: String,
+        /// Wait for the pane's agent instead: until it is done, idle, blocked or fails.
+        /// Exits 0 for done/idle, 2 for blocked, 1 otherwise
+        #[arg(long)]
+        agent: bool,
+        /// Give up after this many seconds (exit 1)
+        #[arg(long, requires = "agent", value_name = "SECONDS")]
+        timeout: Option<f64>,
+    },
     /// Open the TUI focused on a pane (plain `m` opens it where you left off)
     Attach { pane: Option<String> },
     /// Type text into a pane ("-" reads it from stdin)
@@ -112,6 +122,25 @@ enum Cmd {
     Kill { id: String },
     /// Rename a tab or workspace
     Rename { id: String, name: String },
+    /// The Claude Code skill that teaches agents to drive m
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Install it for Claude Code: ~/.claude/skills/m (or $CLAUDE_CONFIG_DIR), or ./.claude with --project
+    Setup {
+        #[arg(long)]
+        project: bool,
+        /// Replace a SKILL.md that m didn't write
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print it
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -139,6 +168,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             match Conn::connect_existing(&paths)? {
                 Some(mut c) => c.call(&Request::Shutdown).map(|_| ())?,
                 None => eprintln!("m: no server running"),
+            }
+            return Ok(());
+        }
+        Some(Cmd::Skill { action }) => {
+            match action {
+                SkillAction::Show => print!("{}", skill::content()),
+                SkillAction::Setup { project, force } => {
+                    match skill::install(&skill::config_dir(project)?, force)? {
+                        skill::Outcome::Installed(p) => println!("installed {}", p.display()),
+                        skill::Outcome::UpToDate(p) => println!("{} is up to date", p.display()),
+                    }
+                }
             }
             return Ok(());
         }
@@ -215,7 +256,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{pane}");
             }
         }
-        Cmd::Wait { pane } => wait_for(&mut conn, pane)?,
+        Cmd::Wait {
+            pane, agent: false, ..
+        } => wait_for(&mut conn, pane)?,
+        Cmd::Wait { pane, timeout, .. } => wait_agent(&paths, conn, &pane, timeout)?,
         Cmd::Send {
             pane,
             mut text,
@@ -258,7 +302,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Rename { id, name } => {
             conn.call(&Request::Rename { id, name })?;
         }
-        Cmd::Server { .. } | Cmd::Attach { .. } => unreachable!("handled above"),
+        Cmd::Server { .. } | Cmd::Attach { .. } | Cmd::Skill { .. } => {
+            unreachable!("handled above")
+        }
     }
     Ok(())
 }
@@ -284,6 +330,79 @@ fn wait_for(conn: &mut Conn, pane: String) -> anyhow::Result<()> {
             1
         }
     });
+}
+
+/// Block until the pane's agent settles, print its state, and exit 0 (done/idle), 2 (blocked)
+/// or 1 (error, pane gone, timeout). An agent that hasn't reported yet counts as settled at its
+/// first idle (its prompt is ready). One that is already idle or done must first start a new
+/// turn, so this can follow `send` without racing it.
+fn wait_agent(
+    paths: &Paths,
+    mut events: Conn,
+    pane: &str,
+    timeout: Option<f64>,
+) -> anyhow::Result<()> {
+    let deadline =
+        timeout.map(|s| std::time::Instant::now() + std::time::Duration::from_secs_f64(s));
+    events.call(&Request::Events)?;
+    // State as of now, read after subscribing so no change can slip between the two.
+    let Response::Ls { panes, .. } = Conn::connect(paths)?.call(&Request::Ls)? else {
+        bail!("unexpected reply from the m server")
+    };
+    let Some(info) = panes.get(pane) else {
+        bail!("no such pane: {pane}")
+    };
+    let first = info.agent.as_ref().map(|a| a.status.clone());
+    let mut need_turn = first
+        .as_ref()
+        .is_some_and(|s| s.state != "working" && s.state != "blocked");
+    let mut status = first;
+    loop {
+        if let Some(s) = &status {
+            let settled = match s.state.as_str() {
+                "blocked" => Some(2),
+                "done" | "idle" if !need_turn => Some(0),
+                "error" if !need_turn => Some(1),
+                "working" => {
+                    need_turn = false;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(code) = settled {
+                let why = s.msg.as_ref().or(s.kind.as_ref());
+                println!(
+                    "{}{}",
+                    s.state,
+                    why.map(|w| format!(": {w}")).unwrap_or_default()
+                );
+                std::process::exit(code);
+            }
+        }
+        if let Some(d) = deadline {
+            let left = d.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                let state = status.as_ref().map_or("not reported", |s| s.state.as_str());
+                eprintln!("m: timed out; agent is {state}");
+                std::process::exit(1);
+            }
+            events.set_timeout(Some(left))?;
+        }
+        match events.recv() {
+            Ok(Some(Response::Event(Event::Agent { pane: p, agent }))) if p == pane => {
+                status = agent.map(|a| a.status);
+            }
+            Ok(Some(Response::Event(Event::PaneExited { pane: p, .. }))) if p == pane => {
+                eprintln!("m: {pane} exited");
+                std::process::exit(1);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("the m server went away"),
+            // A read timeout; the deadline check above reports it.
+            Err(_) if deadline.is_some() => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Drop trailing blank lines (the unused part of the screen), then keep the last `n`.

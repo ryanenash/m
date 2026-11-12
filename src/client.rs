@@ -61,6 +61,11 @@ impl Conn {
         Sender(self.writer.clone())
     }
 
+    /// Make `recv` give up after `d`; None waits forever.
+    pub fn set_timeout(&self, d: Option<Duration>) -> anyhow::Result<()> {
+        Ok(self.reader.get_ref().set_read_timeout(d)?)
+    }
+
     pub fn recv(&mut self) -> anyhow::Result<Option<Response>> {
         Ok(read_msg(&mut self.reader)?)
     }

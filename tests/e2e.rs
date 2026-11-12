@@ -536,3 +536,65 @@ fn agent_state_from_osc_7501_with_notifications() {
         std::fs::read_to_string(&notified).is_ok_and(|n| n.contains(" · p1 | needs you: allow rm?"))
     });
 }
+
+#[test]
+fn skill_setup_installs_into_claude_config() {
+    let env = Env::new("skill");
+    let out = env.m(&["skill", "setup"]);
+    let path = env.dir.join("claude-config/skills/m/SKILL.md");
+    assert_eq!(out.trim(), format!("installed {}", path.display()));
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("---\nname: m\n")
+    );
+    assert!(env.m(&["skill", "setup"]).contains("is up to date"));
+}
+
+#[test]
+fn wait_agent_follows_turns() {
+    let env = Env::new("waitagent");
+    let script = r#"
+        stty raw -echo
+        printf '\033]7501;?\007'
+        dd bs=1 count=9 >/dev/null 2>&1
+        stty sane
+        sleep 1
+        printf '\033]7501;state=idle:app=claude-code\007'
+        sleep 1.5
+        printf '\033]7501;state=working:app=claude-code\007'
+        sleep 0.5
+        printf '\033]7501;state=done:app=claude-code:msg=%s\007' "$(printf 'all good' | base64)"
+        sleep 1
+        printf '\033]7501;state=blocked:app=claude-code:kind=permission\007'
+        sleep 600
+    "#;
+    let work = env.dir.join("work");
+    let p = env
+        .m(&[
+            "new",
+            "-c",
+            work.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .trim()
+        .to_owned();
+    let wait = || {
+        let out = env.m_raw(&["wait", &p, "--agent", "--timeout", "10"]);
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap().trim().to_owned(),
+        )
+    };
+    // Not reported yet: ready at its first idle.
+    assert_eq!(wait(), (Some(0), "idle".into()));
+    // Already idle: waits for a whole turn.
+    assert_eq!(wait(), (Some(0), "done: all good".into()));
+    // Blocked is exit code 2.
+    assert_eq!(wait(), (Some(2), "blocked: permission".into()));
+    let out = env.m_raw(&["wait", "p999", "--agent"]);
+    assert_eq!(out.status.code(), Some(1));
+}
