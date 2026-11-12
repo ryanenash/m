@@ -1,8 +1,9 @@
 //! Messages between clients and the server: one JSON object per line over the Unix socket.
 //!
-//! Every client (the CLI, the attach view, later the TUI, the Mac app and agents) speaks this,
-//! so it stays plain JSON that is easy to drive by hand with `socat`.
+//! Every client (the CLI, the TUI, later the Mac app, and agents) speaks this, so it stays
+//! plain JSON that is easy to drive by hand with `socat`.
 
+use crate::keys::KeySpec;
 use crate::model::State;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,23 +60,35 @@ pub enum Request {
     Capture {
         pane: String,
     },
-    /// Switch this connection into attached mode. With no pane, attach to the last one used,
-    /// or create one in `cwd` when there are none.
-    Attach {
-        pane: Option<String>,
-        cwd: PathBuf,
+    /// Stream `Frame`s of a pane to this connection, sized to the client's view of it. Sending
+    /// it again with a new size resizes the pane. A connection can view many panes at once.
+    View {
+        pane: String,
         cols: u16,
         rows: u16,
     },
-    /// Keystrokes from an attached client, base64 because raw mode yields arbitrary bytes.
-    Input {
-        data: String,
+    Unview {
+        pane: String,
     },
-    Resize {
-        cols: u16,
-        rows: u16,
+    /// A key pressed in a client. The server encodes it using the pane's modes.
+    Key {
+        pane: String,
+        key: KeySpec,
     },
-    Detach,
+    /// Pasted text; bracketed if the app asked for it, with unsafe control bytes stripped.
+    Paste {
+        pane: String,
+        text: String,
+    },
+    /// Move the pane's view into scrollback: negative is up. Any key returns to the bottom.
+    Scroll {
+        pane: String,
+        lines: i32,
+    },
+    /// Remember the pane a client is looking at, so the next `m` opens there.
+    Focus {
+        pane: String,
+    },
     Shutdown,
 }
 
@@ -90,6 +103,8 @@ pub enum Response {
         state: State,
         /// Runtime facts about each live pane, keyed by pane id.
         panes: BTreeMap<String, PaneInfo>,
+        /// The pane a client last focused.
+        focused: Option<String>,
     },
     Created {
         pane: String,
@@ -103,12 +118,9 @@ pub enum Response {
     Capture {
         text: String,
     },
-    Attached {
+    Frame {
         pane: String,
-    },
-    Frame(Frame),
-    Detached {
-        reason: String,
+        frame: Frame,
     },
 }
 
@@ -141,7 +153,7 @@ pub enum Event {
     },
 }
 
-/// Screen contents for an attached client. Rows not listed are unchanged since the last frame.
+/// Screen contents of a viewed pane. Rows not listed are unchanged since the last frame.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Frame {
     pub cols: u16,
@@ -151,7 +163,9 @@ pub struct Frame {
     pub lines: Vec<Line>,
     /// (x, y) in cells, or None when the cursor is hidden or off-screen.
     pub cursor: Option<(u16, u16)>,
-    pub modes: Modes,
+    /// How many rows the view is scrolled up from the bottom; 0 when following output.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub scrolled: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -160,20 +174,53 @@ pub struct Line {
     pub runs: Vec<Run>,
 }
 
-/// Text sharing one style. `sgr` is the SGR parameter list, e.g. "1;38;5;2"; empty is default.
+/// Text sharing one style. Wide characters take two columns; the text has no filler for them.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct Run {
-    pub sgr: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Style::is_default")]
+    pub style: Style,
 }
 
-/// Input modes the app inside the pane asked for. The attach client mirrors them onto the
-/// real terminal so it encodes keys and pastes the way the app expects.
+/// A cell style. Fields at their default are left out of the JSON to keep frames small.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Modes {
-    pub app_cursor: bool,
-    pub bracketed_paste: bool,
-    pub focus_events: bool,
+pub struct Style {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<Color>,
+    /// Bit set of the `attr` constants.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attrs: u16,
+}
+
+impl Style {
+    pub fn is_default(&self) -> bool {
+        *self == Style::default()
+    }
+}
+
+pub mod attr {
+    pub const BOLD: u16 = 1;
+    pub const FAINT: u16 = 1 << 1;
+    pub const ITALIC: u16 = 1 << 2;
+    pub const UNDERLINE: u16 = 1 << 3;
+    pub const BLINK: u16 = 1 << 4;
+    pub const INVERSE: u16 = 1 << 5;
+    pub const INVISIBLE: u16 = 1 << 6;
+    pub const STRIKETHROUGH: u16 = 1 << 7;
+}
+
+/// A palette index (kept as an index so the user's theme applies) or an RGB triple.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Color {
+    Indexed(u8),
+    Rgb([u8; 3]),
+}
+
+fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 pub fn write_msg<T: Serialize>(w: &mut impl Write, msg: &T) -> std::io::Result<()> {

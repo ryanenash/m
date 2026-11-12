@@ -344,3 +344,120 @@ fn other_commands_come_back_as_shells() {
         env.m(&["capture", &p]).contains("i-am-a-shell")
     });
 }
+
+/// The real TUI in a PTY, with libghostty as the terminal: it parses the TUI's output and
+/// answers the queries the TUI sends at startup, just as the user's terminal would.
+struct Tui {
+    writer: Box<dyn Write + Send>,
+    output: std::sync::mpsc::Receiver<Vec<u8>>,
+    term: libghostty_vt::Terminal<'static, 'static>,
+    replies: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+impl Tui {
+    fn start(env: &Env) -> Tui {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        let (cols, rows) = (100, 30);
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_m"));
+        cmd.cwd(env.dir.join("work"));
+        cmd.env("M_SOCKET", env.dir.join("m.sock"));
+        cmd.env("M_STATE_DIR", env.dir.join("state"));
+        cmd.env("M_CONFIG", env.dir.join("none.toml"));
+        cmd.env("SHELL", "/bin/sh");
+        cmd.env("TERM", "xterm-256color");
+        let child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader().unwrap();
+        let (tx, output) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n @ 1..) = std::io::Read::read(&mut reader, &mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let r = replies.clone();
+        let mut term = libghostty_vt::Terminal::new(cols, rows).unwrap();
+        term.on_pty_write(move |_, data| r.lock().unwrap().extend_from_slice(data))
+            .unwrap();
+        // Keep the master alive for the life of the test, or the PTY hangs up.
+        let writer = pty.master.take_writer().unwrap();
+        std::mem::forget(pty.master);
+        Tui {
+            writer,
+            output,
+            term,
+            replies,
+            child,
+        }
+    }
+
+    fn screen(&mut self) -> String {
+        while let Ok(bytes) = self.output.try_recv() {
+            self.term.vt_write(&bytes);
+        }
+        let replies: Vec<u8> = std::mem::take(&mut *self.replies.lock().unwrap());
+        if !replies.is_empty() {
+            self.writer.write_all(&replies).unwrap();
+        }
+        let mut f = libghostty_vt::fmt::Formatter::new(&self.term).unwrap();
+        f.set_format(libghostty_vt::fmt::Format::Plain).unwrap();
+        String::from_utf8_lossy(&f.format_alloc(None).unwrap()).into_owned()
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        let start = Instant::now();
+        loop {
+            let screen = self.screen();
+            if screen.contains(text) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no {text:?} on screen:\n{screen}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn typed(&mut self, bytes: &str) {
+        self.writer.write_all(bytes.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn tui_types_splits_and_detaches_leaving_panes_running() {
+    let env = Env::new("tui");
+    let mut tui = Tui::start(&env);
+    tui.wait_for("C-b ? for help");
+    tui.wait_for("p1 shell");
+
+    tui.typed("echo tui-$((40+2))\r");
+    tui.wait_for("tui-42");
+
+    tui.typed("\x02%"); // prefix, then split side by side
+    wait_until("two panes", || pane_ids(&env.state()).len() == 2);
+    let right = pane_ids(&env.state())[1].clone();
+    tui.wait_for(&format!("{right} shell"));
+    // The new pane has the focus, and its PTY is sized to its share of the screen: half the
+    // 71-column body less the divider, by 30 rows less tab bar, status line and title bar.
+    tui.typed("stty size\r");
+    tui.wait_for("27 35");
+
+    tui.typed("\x02d"); // detach
+    wait_until("the TUI to exit", || {
+        matches!(tui.child.try_wait(), Ok(Some(_)))
+    });
+    assert_eq!(pane_ids(&env.state()).len(), 2, "panes outlive the TUI");
+}

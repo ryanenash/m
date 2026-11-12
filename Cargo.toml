@@ -12,16 +12,17 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 libc = "0.2"
 # libghostty is pre-1.0: pin an exact revision and only touch it through src/screen.rs.
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "482657e009192c99baf3fd9e400453cd37b449bb" }
 portable-pty = "0.9"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"
+toml = "1.2.1"
 uuid = { version = "1", features = ["v4"] }
 
 # libghostty in Zig's Debug mode parses about 3 KB/s, too slow to use even while developing.
@@ -29,3 +30,6 @@ uuid = { version = "1", features = ["v4"] }
 [profile.dev.package.libghostty-vt-sys]
 opt-level = 3
 debug = false
+
+[dev-dependencies]
+insta = "1.49.0"

@@ -15,13 +15,14 @@ Ubuntu 24.04 x86_64. Remove an entry once it has been checked for real.
   must stay under the ~104-byte `sun_path` limit.
 - **Login shell:** `CommandBuilder::new_default_prog` (zsh by default on macOS).
 - **Notifications** (milestone 4): not written yet.
+- **The TUI in Mac terminals** (Terminal.app, iTerm2, Ghostty): keyboard enhancement, mouse, and
+  Option as Alt (`M-x` arrives only if the terminal is set to send Option as Meta/Esc).
+- **Config path:** `~/.config/m/config.toml` on macOS too, not `~/Library/Application Support`.
 
 ## Everywhere
 
-- **Several clients of different sizes on one pane:** the last one to resize wins. A smaller client
-  clips its view; this has only been reasoned about.
-- **Mouse and kitty keyboard protocol through `m attach`:** not passed through. Apps fall back to
-  legacy key encoding. Due with the milestone 3 TUI.
+- **Several clients of different sizes on one pane** (two TUIs, or a TUI plus the Mac app later): the
+  last one to resize wins, and the other clips its view. Only reasoned about.
 - **Claude panes started with `-c`/`--continue` or a bare `--resume`:** the session id can't be known,
   so a restore uses `--continue`. Unit-tested only.
 - **`claude` started by hand inside a shell pane:** restores as a shell. Milestone 4 (OSC 7501) can
@@ -43,3 +44,26 @@ Ubuntu 24.04 x86_64. Remove an entry once it has been checked for real.
 - **Title events are noisy:** Claude animates its title with a spinner, so `events` sees several
   `title_changed` per second while it works. Agent state (milestone 4) is meant to be the real signal.
 - **Several `m events` / `m wait` clients at once**, and a client that disconnects mid-wait.
+
+## TUI (milestone 3)
+
+Covered: unit tests for the state machine, insta snapshots of the rendering, one end-to-end test
+that runs the real TUI in a PTY (libghostty as the terminal), and a manual run in tmux driving vim,
+bash and Claude Code (colours, zoom, scrollback, detach and reattach).
+
+- **Keyboard enhancement (kitty protocol) on the outer terminal:** never exercised. tmux and the test
+  harness don't advertise it, so the fallback path is all that has run. Shift-Enter reaching Claude as
+  a newline depends on it.
+- **Mouse:** click to focus, sidebar click, and wheel are unit-tested, but not clicked in a real
+  terminal. With mouse capture on, selecting text needs Shift held (terminal-dependent).
+- **Pasting through the TUI:** the libghostty paste encoder is unit-tested, but nothing has been pasted
+  into a real terminal running the TUI.
+- **Width mismatches:** ratatui measures text with `unicode-width`, while panes are laid out by
+  libghostty. Emoji or ambiguous-width characters on which they disagree may shift the rest of a row.
+- **W (new workspace) and the rename prompts in a live session:** unit-tested only.
+- **Tiny terminals:** below about 60x10 the layout degrades (sidebar hides, panes get one row).
+  Nothing crashed in tests, but it hasn't been tried.
+- **Redraw cost:** every batch of input redraws the whole screen (ratatui diffs what it sends). Not
+  measured with several busy panes.
+- **Long titles crowd the sidebar:** shells put user@host:path in the title, and it is simply cut off.
+

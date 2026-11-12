@@ -1,7 +1,8 @@
-//! `m`: one binary that is the server, the CLI and (later) the TUI.
+//! `m`: one binary that is the server, the CLI and the TUI.
 
 mod claude;
 mod client;
+mod config;
 mod keys;
 mod model;
 mod pane;
@@ -10,6 +11,7 @@ mod procinfo;
 mod protocol;
 mod screen;
 mod server;
+mod tui;
 
 use anyhow::bail;
 use clap::{Parser, Subcommand};
@@ -76,7 +78,7 @@ enum Cmd {
     },
     /// Wait for a pane's process to exit, print its output and exit with its code
     Wait { pane: String },
-    /// Show a pane full-screen; detach with Ctrl-b d
+    /// Open the TUI focused on a pane (plain `m` opens it where you left off)
     Attach { pane: Option<String> },
     /// Type text into a pane ("-" reads it from stdin)
     Send {
@@ -126,8 +128,8 @@ fn main() {
 fn run(cli: Cli) -> anyhow::Result<()> {
     let paths = Paths::from_env();
     let cmd = match cli.cmd {
-        None => return client::attach(&paths, None),
-        Some(Cmd::Attach { pane }) => return client::attach(&paths, pane),
+        None => return tui::run(&paths, None),
+        Some(Cmd::Attach { pane }) => return tui::run(&paths, pane),
         Some(Cmd::Server { action: None }) => return server::run(paths),
         Some(Cmd::Server {
             action: Some(ServerAction::Stop),
@@ -157,7 +159,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     };
     match cmd {
         Cmd::Ls { json } => {
-            let Response::Ls { state, panes } = conn.call(&Request::Ls)? else {
+            let Response::Ls { state, panes, .. } = conn.call(&Request::Ls)? else {
                 bail!("unexpected reply")
             };
             if json {

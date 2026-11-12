@@ -4,13 +4,14 @@
 //! knows the libghostty API. Swapping or upgrading the backend means touching one file.
 
 use crate::keys::{KeyCode, KeySpec, Named};
-use crate::protocol::{Frame, Line, Modes, Run};
+use crate::protocol::{Color, Frame, Line, Run, Style, attr};
 use libghostty_vt::fmt::{Format, Formatter};
 use libghostty_vt::key::{self, Key, Mods};
 use libghostty_vt::mode::Mode;
 use libghostty_vt::render::{CellIterator, Dirty, RowIterator};
 use libghostty_vt::screen::CellWide;
 use libghostty_vt::style::{StyleColor, Underline};
+use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{RenderState, Terminal};
 
 const SCROLLBACK_BYTES: usize = 10_000_000;
@@ -26,6 +27,10 @@ pub trait Screen {
     fn text(&self) -> String;
     /// The bytes this key sends, given the modes the app has set.
     fn encode_key(&mut self, key: &KeySpec) -> Vec<u8>;
+    /// The bytes for pasting `text`: bracketed if the app asked, unsafe control bytes removed.
+    fn encode_paste(&self, text: &str) -> Vec<u8>;
+    /// Move the view into scrollback (negative is up), or back to the bottom with None.
+    fn scroll(&mut self, lines: Option<isize>);
 }
 
 pub enum ScreenEvent<'a> {
@@ -107,17 +112,9 @@ impl GhosttyScreen {
         Ok(out)
     }
 
-    fn modes(&self) -> Modes {
-        let on = |m| self.term.mode(m).unwrap_or(false);
-        Modes {
-            app_cursor: on(Mode::DECCKM),
-            bracketed_paste: on(Mode::BRACKETED_PASTE),
-            focus_events: on(Mode::FOCUS_EVENT),
-        }
-    }
-
     fn try_frame(&mut self, full: bool) -> anyhow::Result<Option<Frame>> {
-        let modes = self.modes();
+        let bar = self.term.scrollbar()?;
+        let scrolled = bar.total.saturating_sub(bar.offset + bar.len);
         let snap = self.render.update(&self.term)?;
         let dirty = snap.dirty()?;
         if dirty == Dirty::Clean && !full {
@@ -134,7 +131,7 @@ impl GhosttyScreen {
                 .viewport
                 .filter(|_| cursor.visible)
                 .map(|c| (c.x, c.y)),
-            modes,
+            scrolled,
         };
 
         let mut rows = self.rows_it.update(&snap)?;
@@ -149,7 +146,7 @@ impl GhosttyScreen {
                     if cell.raw_cell()?.wide()? == CellWide::SpacerTail {
                         continue;
                     }
-                    let sgr = sgr(&cell.style()?);
+                    let style = style(&cell.style()?);
                     cell.graphemes_utf8(&mut grapheme)?;
                     let text = if grapheme.is_empty() {
                         " "
@@ -157,15 +154,15 @@ impl GhosttyScreen {
                         grapheme.as_str()
                     };
                     match runs.last_mut() {
-                        Some(last) if last.sgr == sgr => last.text.push_str(text),
+                        Some(last) if last.style == style => last.text.push_str(text),
                         _ => runs.push(Run {
-                            sgr,
                             text: text.to_owned(),
+                            style,
                         }),
                     }
                 }
-                // Trailing unstyled blanks are implied: the client clears to end of line.
-                if let Some(last) = runs.last_mut().filter(|r| r.sgr.is_empty()) {
+                // Trailing unstyled blanks are implied: a client clears the rest of the row.
+                if let Some(last) = runs.last_mut().filter(|r| r.style.is_default()) {
                     last.text.truncate(last.text.trim_end_matches(' ').len());
                     if last.text.is_empty() {
                         runs.pop();
@@ -219,6 +216,30 @@ impl Screen for GhosttyScreen {
             vec![]
         })
     }
+
+    fn encode_paste(&self, text: &str) -> Vec<u8> {
+        let bracketed = self.term.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
+        let mut data = text.as_bytes().to_vec();
+        // Bracketing adds 12 bytes; nothing else grows the text.
+        let mut out = vec![0u8; data.len() + 12];
+        match libghostty_vt::paste::encode(&mut data, bracketed, &mut out) {
+            Ok(n) => {
+                out.truncate(n);
+                out
+            }
+            Err(e) => {
+                eprintln!("cannot encode paste: {e}");
+                vec![]
+            }
+        }
+    }
+
+    fn scroll(&mut self, lines: Option<isize>) {
+        self.term.scroll_viewport(match lines {
+            Some(n) => ScrollViewport::Delta(n),
+            None => ScrollViewport::Bottom,
+        });
+    }
 }
 
 fn named_key(n: Named) -> Key {
@@ -269,49 +290,34 @@ fn offset(first: Key, n: u8) -> Key {
     Key::try_from(first as i32 + i32::from(n)).unwrap_or(Key::Unidentified)
 }
 
-/// SGR parameters for a cell style, keeping palette colours as indices so the user's
-/// terminal theme still applies.
-fn sgr(s: &libghostty_vt::style::Style) -> String {
-    let mut p: Vec<String> = vec![];
+/// Our wire style for a libghostty cell style. Palette colours stay indices so the user's
+/// terminal theme still applies; overline and underline colour have no equivalent and are dropped.
+fn style(s: &libghostty_vt::style::Style) -> Style {
     let flags = [
-        (s.bold, "1"),
-        (s.faint, "2"),
-        (s.italic, "3"),
-        (s.blink, "5"),
-        (s.inverse, "7"),
-        (s.invisible, "8"),
-        (s.strikethrough, "9"),
-        (s.overline, "53"),
+        (s.bold, attr::BOLD),
+        (s.faint, attr::FAINT),
+        (s.italic, attr::ITALIC),
+        (s.underline != Underline::None, attr::UNDERLINE),
+        (s.blink, attr::BLINK),
+        (s.inverse, attr::INVERSE),
+        (s.invisible, attr::INVISIBLE),
+        (s.strikethrough, attr::STRIKETHROUGH),
     ];
-    p.extend(
-        flags
+    Style {
+        fg: color(s.fg_color),
+        bg: color(s.bg_color),
+        attrs: flags
             .iter()
             .filter(|(on, _)| *on)
-            .map(|(_, code)| code.to_string()),
-    );
-    match s.underline {
-        Underline::None => {}
-        Underline::Single => p.push("4".into()),
-        Underline::Double => p.push("4:2".into()),
-        Underline::Curly => p.push("4:3".into()),
-        Underline::Dotted => p.push("4:4".into()),
-        Underline::Dashed => p.push("4:5".into()),
-        _ => p.push("4".into()),
+            .fold(0, |a, (_, bit)| a | bit),
     }
-    color(&mut p, s.fg_color, 30, 90, "38");
-    color(&mut p, s.bg_color, 40, 100, "48");
-    color(&mut p, s.underline_color, 0, 0, "58");
-    p.join(";")
 }
 
-fn color(p: &mut Vec<String>, c: StyleColor, base: u8, bright: u8, ext: &str) {
+fn color(c: StyleColor) -> Option<Color> {
     match c {
-        StyleColor::None => {}
-        // The 16 basic colours use their short codes, which every terminal understands.
-        StyleColor::Palette(i) if i.0 < 8 && base != 0 => p.push((base + i.0).to_string()),
-        StyleColor::Palette(i) if i.0 < 16 && base != 0 => p.push((bright + i.0 - 8).to_string()),
-        StyleColor::Palette(i) => p.push(format!("{ext};5;{}", i.0)),
-        StyleColor::Rgb(c) => p.push(format!("{ext};2;{};{};{}", c.r, c.g, c.b)),
+        StyleColor::None => None,
+        StyleColor::Palette(i) => Some(Color::Indexed(i.0)),
+        StyleColor::Rgb(c) => Some(Color::Rgb([c.r, c.g, c.b])),
     }
 }
 
@@ -342,16 +348,20 @@ mod tests {
             f.lines[0].runs,
             [
                 Run {
-                    sgr: "1;31".into(),
-                    text: "red".into()
+                    text: "red".into(),
+                    style: Style {
+                        fg: Some(Color::Indexed(1)),
+                        bg: None,
+                        attrs: attr::BOLD
+                    },
                 },
                 Run {
-                    sgr: "".into(),
-                    text: " plain".into()
+                    text: " plain".into(),
+                    style: Style::default()
                 },
             ]
         );
-        assert_eq!(f.lines[1].runs[0].sgr, "38;2;1;2;3");
+        assert_eq!(f.lines[1].runs[0].style.fg, Some(Color::Rgb([1, 2, 3])));
         assert_eq!(f.cursor, Some((3, 1)));
     }
 
@@ -395,11 +405,24 @@ mod tests {
     }
 
     #[test]
-    fn modes_follow_the_app() {
+    fn paste_follows_the_app() {
         let mut s = screen(10, 2);
-        s.feed(b"\x1b[?1h\x1b[?2004h");
-        let m = s.frame(true).unwrap().modes;
-        assert!(m.app_cursor && m.bracketed_paste && !m.focus_events);
+        assert_eq!(s.encode_paste("a\nb"), b"a\rb");
+        s.feed(b"\x1b[?2004h");
+        assert_eq!(s.encode_paste("a\x1bb"), b"\x1b[200~a b\x1b[201~");
+    }
+
+    #[test]
+    fn scrolls_into_history_and_back() {
+        let mut s = screen(10, 3);
+        s.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+        s.frame(true);
+        s.scroll(Some(-2));
+        let f = s.frame(false).unwrap();
+        assert_eq!((f.scrolled, row_text(&f, 0)), (2, "1".into()));
+        s.scroll(None);
+        let f = s.frame(false).unwrap();
+        assert_eq!((f.scrolled, row_text(&f, 0)), (0, "3".into()));
     }
 
     fn keys(s: &mut GhosttyScreen, spec: &str) -> Vec<u8> {

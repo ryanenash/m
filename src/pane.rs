@@ -30,6 +30,9 @@ pub enum PaneMsg {
     Eof,
     Input(Vec<u8>),
     Keys(Vec<KeySpec>),
+    Paste(String),
+    /// Lines to scroll the view (negative is up), or None for back to the bottom.
+    Scroll(Option<isize>),
     Resize(u16, u16),
     /// Start streaming frames to a client. It gets a full frame first.
     Subscribe(u64, Sender<Response>),
@@ -182,7 +185,7 @@ fn run(
         if let Some((code, _)) = exited
             && eof
         {
-            return finish(&subs, &notify, &screen, code);
+            return finish(&notify, &screen, code);
         }
         let deadline = frame_due.into_iter().chain(exited.map(|(_, d)| d)).min();
         let msg = match deadline {
@@ -196,11 +199,18 @@ fn run(
                 if let Some((code, until)) = exited
                     && until <= Instant::now()
                 {
-                    return finish(&subs, &notify, &screen, code);
+                    return finish(&notify, &screen, code);
                 }
                 if frame_due.is_some_and(|d| d <= Instant::now()) {
                     if let Some(f) = screen.frame(full_due) {
-                        subs.retain(|(_, tx)| tx.send(Response::Frame(f.clone())).is_ok());
+                        subs.retain(|(_, tx)| {
+                            let frame = f.clone();
+                            tx.send(Response::Frame {
+                                pane: id.to_owned(),
+                                frame,
+                            })
+                            .is_ok()
+                        });
                     }
                     (frame_due, full_due) = (None, false);
                 }
@@ -211,13 +221,21 @@ fn run(
         match msg {
             PaneMsg::Output(bytes) => screen.feed(&bytes),
             PaneMsg::Eof => eof = true,
+            // Typing into a pane jumps its view back to the live screen, as in Ghostty.
             PaneMsg::Input(bytes) => {
+                screen.scroll(None);
                 let _ = writer.borrow_mut().write_all(&bytes);
             }
             PaneMsg::Keys(keys) => {
+                screen.scroll(None);
                 let bytes: Vec<u8> = keys.iter().flat_map(|k| screen.encode_key(k)).collect();
                 let _ = writer.borrow_mut().write_all(&bytes);
             }
+            PaneMsg::Paste(text) => {
+                screen.scroll(None);
+                let _ = writer.borrow_mut().write_all(&screen.encode_paste(&text));
+            }
+            PaneMsg::Scroll(lines) => screen.scroll(lines),
             PaneMsg::Resize(cols, rows) => {
                 if (cols, rows) != screen.size() && cols > 0 && rows > 0 {
                     let size = PtySize {
@@ -254,17 +272,7 @@ fn run(
     }
 }
 
-fn finish(
-    subs: &[(u64, Sender<Response>)],
-    notify: &NotifyFn,
-    screen: &impl Screen,
-    code: Option<i32>,
-) {
-    for (_, tx) in subs {
-        let _ = tx.send(Response::Detached {
-            reason: "pane exited".into(),
-        });
-    }
+fn finish(notify: &NotifyFn, screen: &impl Screen, code: Option<i32>) {
     notify(PaneEvent::Exited {
         code,
         text: screen.text(),

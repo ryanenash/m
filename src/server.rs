@@ -10,7 +10,6 @@ use crate::paths::Paths;
 use crate::protocol::{Event, PaneInfo, Request, Response, read_msg, write_msg};
 use crate::{claude, keys, procinfo};
 use anyhow::{Context, anyhow, bail};
-use base64::Engine;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -39,7 +38,7 @@ struct Inner {
     state: State,
     panes: HashMap<String, PaneHandle>,
     titles: HashMap<String, String>,
-    last_attached: Option<String>,
+    focused: Option<String>,
     /// Connections streaming `m events`.
     event_subs: Vec<Sender<Response>>,
     /// Connections waiting for a pane to exit, by pane id.
@@ -259,8 +258,8 @@ impl Server {
                 eprintln!("{id} exited with {code:?}");
                 inner.panes.remove(id);
                 inner.titles.remove(id);
-                if inner.last_attached.as_deref() == Some(id) {
-                    inner.last_attached = None;
+                if inner.focused.as_deref() == Some(id) {
+                    inner.focused = None;
                 }
                 // Already gone from the layout if it was killed.
                 if inner.state.remove_pane(id) {
@@ -333,12 +332,8 @@ impl Server {
             }
         });
         let mut reader = BufReader::new(stream);
-        let mut attached: Option<Sender<PaneMsg>> = None;
-        let detach = |attached: &mut Option<Sender<PaneMsg>>| {
-            if let Some(pane) = attached.take() {
-                let _ = pane.send(PaneMsg::Unsubscribe(client));
-            }
-        };
+        // Panes this connection is viewing; their actors stream frames straight to `tx`.
+        let mut viewing: HashMap<String, Sender<PaneMsg>> = HashMap::new();
 
         loop {
             let req = match read_msg::<Request>(&mut reader) {
@@ -352,19 +347,18 @@ impl Server {
                 }
             };
             match req {
-                Request::Attach {
-                    pane,
-                    cwd,
-                    cols,
-                    rows,
-                } => {
-                    detach(&mut attached);
-                    match self.attach_target(pane, &cwd) {
-                        Ok((id, pane_tx)) => {
-                            let _ = tx.send(Response::Attached { pane: id });
+                // Interactive requests get no reply on success: a TUI sends one per keystroke.
+                Request::View { pane, cols, rows } => {
+                    if let Some(pane_tx) = viewing.get(&pane) {
+                        let _ = pane_tx.send(PaneMsg::Resize(cols, rows));
+                        continue;
+                    }
+                    match self.pane_tx(&pane) {
+                        Ok(pane_tx) => {
+                            // Resize first, so the full frame the new subscriber gets is at its size.
                             let _ = pane_tx.send(PaneMsg::Resize(cols, rows));
                             let _ = pane_tx.send(PaneMsg::Subscribe(client, tx.clone()));
-                            attached = Some(pane_tx);
+                            viewing.insert(pane, pane_tx);
                         }
                         Err(e) => {
                             let _ = tx.send(Response::Error {
@@ -373,24 +367,20 @@ impl Server {
                         }
                     }
                 }
-                Request::Input { data } => {
-                    if let (Some(pane), Ok(bytes)) = (
-                        &attached,
-                        base64::engine::general_purpose::STANDARD.decode(data),
-                    ) {
-                        let _ = pane.send(PaneMsg::Input(bytes));
+                Request::Unview { pane } => {
+                    if let Some(pane_tx) = viewing.remove(&pane) {
+                        let _ = pane_tx.send(PaneMsg::Unsubscribe(client));
                     }
                 }
-                Request::Resize { cols, rows } => {
-                    if let Some(pane) = &attached {
-                        let _ = pane.send(PaneMsg::Resize(cols, rows));
+                Request::Key { .. }
+                | Request::Paste { .. }
+                | Request::Scroll { .. }
+                | Request::Focus { .. } => {
+                    if let Err(e) = self.interact(req) {
+                        let _ = tx.send(Response::Error {
+                            message: e.to_string(),
+                        });
                     }
-                }
-                Request::Detach => {
-                    detach(&mut attached);
-                    let _ = tx.send(Response::Detached {
-                        reason: "detached".into(),
-                    });
                 }
                 Request::Wait { pane } => {
                     let mut inner = self.lock();
@@ -435,41 +425,28 @@ impl Server {
                 }
             }
         }
-        detach(&mut attached);
+        for (_, pane_tx) in viewing {
+            let _ = pane_tx.send(PaneMsg::Unsubscribe(client));
+        }
     }
 
-    fn attach_target(
-        self: &Arc<Self>,
-        pane: Option<String>,
-        cwd: &Path,
-    ) -> anyhow::Result<(String, Sender<PaneMsg>)> {
-        let mut inner = self.lock();
-        let id = match pane {
-            Some(id) => id,
-            None => {
-                let last = inner
-                    .last_attached
-                    .clone()
-                    .filter(|id| inner.panes.contains_key(id));
-                match last.or_else(|| inner.state.panes().next().map(|p| p.id.clone())) {
-                    Some(id) => id,
-                    None => {
-                        let spec = self.new_pane(&mut inner, cwd, None)?;
-                        let id = spec.id.clone();
-                        inner.state.add_tab(cwd, spec);
-                        self.created(&mut inner, &id);
-                        id
-                    }
+    fn interact(&self, req: Request) -> anyhow::Result<()> {
+        match req {
+            Request::Key { pane, key } => self.pane_tx(&pane)?.send(PaneMsg::Keys(vec![key]))?,
+            Request::Paste { pane, text } => self.pane_tx(&pane)?.send(PaneMsg::Paste(text))?,
+            Request::Scroll { pane, lines } => self
+                .pane_tx(&pane)?
+                .send(PaneMsg::Scroll(Some(lines as isize)))?,
+            Request::Focus { pane } => {
+                let mut inner = self.lock();
+                if !inner.panes.contains_key(&pane) {
+                    bail!("no such pane: {pane}");
                 }
+                inner.focused = Some(pane);
             }
-        };
-        let tx = inner
-            .panes
-            .get(&id)
-            .map(|h| h.tx.clone())
-            .ok_or_else(|| anyhow!("no such pane: {id}"))?;
-        inner.last_attached = Some(id.clone());
-        Ok((id, tx))
+            _ => unreachable!("not an interactive request"),
+        }
+        Ok(())
     }
 
     fn request(self: &Arc<Self>, req: Request) -> anyhow::Result<Response> {
@@ -487,6 +464,7 @@ impl Server {
                 Response::Ls {
                     state: inner.state.clone(),
                     panes,
+                    focused: inner.focused.clone(),
                 }
             }
             Request::New { cwd, command } => {
@@ -579,10 +557,12 @@ impl Server {
                     .context("pane did not answer")?;
                 Response::Capture { text }
             }
-            Request::Attach { .. }
-            | Request::Input { .. }
-            | Request::Resize { .. }
-            | Request::Detach
+            Request::View { .. }
+            | Request::Unview { .. }
+            | Request::Key { .. }
+            | Request::Paste { .. }
+            | Request::Scroll { .. }
+            | Request::Focus { .. }
             | Request::Wait { .. }
             | Request::Events
             | Request::Shutdown => {
