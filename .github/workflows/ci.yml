@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # libghostty-vt is built from the Ghostty revision pinned by libghostty-rs, whose
+      # build.zig.zon requires Zig 0.17.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Unit tests, TUI snapshots, and end-to-end tests that start a real server per test.
+      - run: cargo test --locked

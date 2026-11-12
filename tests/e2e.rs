@@ -11,8 +11,9 @@ struct Env {
 
 impl Env {
     fn new(name: &str) -> Self {
-        // Kept short: Unix socket paths are limited to ~104 bytes.
-        let dir = std::env::temp_dir().join(format!("m-e2e-{}-{name}", std::process::id()));
+        // Under /tmp, not $TMPDIR: socket paths are limited to ~104 bytes, and macOS's $TMPDIR
+        // (/var/folders/…/T/) uses up most of that.
+        let dir = PathBuf::from("/tmp").join(format!("m-e2e-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();
         Env {
