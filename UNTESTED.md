@@ -7,8 +7,9 @@ Ubuntu 24.04 x86_64. Remove an entry once it has been checked for real.
 
 - **Build:** libghostty-vt-sys builds Ghostty with Zig 0.17 for the host. Not tried on a Mac, nor on
   Ryan's work Mac, whose toolchain policy is also unknown.
-- **`procinfo::cwd`:** the `proc_pidinfo(PROC_PIDVNODEPATHINFO)` path that saves each shell's directory.
-  Has never been compiled.
+- **Compiles, never linked or run:** `cargo check --target aarch64-apple-darwin --all-targets` passes on
+  Linux (Zig cross-builds libghostty; the macOS-only code type-checks). That includes `procinfo::cwd`
+  (`proc_pidinfo`) and the `osascript` notifier. The macOS CI job will be the first real run.
 - **Server detach:** `setsid` in `client::start_server`. Should behave as on Linux, but closing
   Terminal.app/iTerm while attached hasn't been tried.
 - **Socket location:** macOS has no `XDG_RUNTIME_DIR`, so the socket lands in `/tmp/m-<uid>/`. The path
@@ -105,3 +106,18 @@ are unit-tested; `wait --agent` is tested end to end against a stand-in agent.
   default mode Claude asks before each `m` call. Not tried.
 - **The skill's rules** (don't answer another agent's permission prompt, don't touch the user's
   panes, never `m server stop`) are only instructions; nothing enforces them.
+
+## CI, release and README
+
+- **Neither workflow has run.** Both pass actionlint with shellcheck. The release job's Linux build,
+  packaging, checksum and the README's install steps were run locally.
+- **The x86_64-apple-darwin cross-build** on an Apple-silicon runner: expected to work (the build
+  script passes the target to Zig), but never tried. Its binary isn't smoke-tested, since it
+  can't run there.
+- **Linux release binary:** built on ubuntu-latest, so it needs a glibc at least that new. No
+  musl build.
+- **macOS binaries are unsigned.** `curl` downloads aren't quarantined; browser downloads are.
+  Signing and Homebrew wait until the repo is public.
+- **README mermaid diagram:** not rendered locally (no mermaid CLI here). Check it on GitHub.
+- **`cargo install --git` from the private repo** needs git credentials until it is public.
+
