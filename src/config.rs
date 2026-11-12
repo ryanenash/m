@@ -6,6 +6,8 @@
 //! sidebar = true
 //! sidebar_width = 28
 //! mouse = true         # click to focus, wheel to scroll; hold Shift to select text
+//! notifications = true # when an agent needs you or finishes
+//! notify_command = ["ntfy", "publish", "mytopic"]  # optional: gets title and body appended
 //! ```
 
 use crate::keys::{self, KeySpec};
@@ -20,6 +22,8 @@ pub struct Config {
     pub sidebar: bool,
     pub sidebar_width: u16,
     pub mouse: bool,
+    pub notifications: bool,
+    pub notify_command: Option<Vec<String>>,
 }
 
 impl Default for Config {
@@ -29,6 +33,8 @@ impl Default for Config {
             sidebar: true,
             sidebar_width: 28,
             mouse: true,
+            notifications: true,
+            notify_command: None,
         }
     }
 }

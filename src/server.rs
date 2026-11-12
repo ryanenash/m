@@ -4,11 +4,13 @@
 //! SSH or detaching never touches the panes. If the server itself dies, the next start reads
 //! `state.json` and rebuilds the same workspaces, tabs and splits with fresh shells.
 
+use crate::agent::Agent;
+use crate::config::Config;
 use crate::model::{self, PaneSpec, State};
 use crate::pane::{self, Launch, PaneEvent, PaneHandle, PaneMsg};
 use crate::paths::Paths;
 use crate::protocol::{Event, PaneInfo, Request, Response, read_msg, write_msg};
-use crate::{claude, keys, procinfo};
+use crate::{claude, keys, notify, procinfo};
 use anyhow::{Context, anyhow, bail};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Write};
@@ -29,6 +31,7 @@ const RECENT_EXITS: usize = 64;
 
 pub struct Server {
     paths: Paths,
+    config: Config,
     inner: Mutex<Inner>,
     next_client: AtomicU64,
 }
@@ -38,6 +41,7 @@ struct Inner {
     state: State,
     panes: HashMap<String, PaneHandle>,
     titles: HashMap<String, String>,
+    agents: HashMap<String, Agent>,
     focused: Option<String>,
     /// Connections streaming `m events`.
     event_subs: Vec<Sender<Response>>,
@@ -81,8 +85,14 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
             State::default()
         }
     };
+    // The server reads the same file as the TUI, for the notification settings.
+    let config = crate::config::load().unwrap_or_else(|e| {
+        eprintln!("{e:#}; using default settings");
+        Config::default()
+    });
     let server = Arc::new(Server {
         paths: paths.clone(),
+        config,
         inner: Mutex::new(Inner::default()),
         next_client: AtomicU64::new(1),
     });
@@ -254,10 +264,46 @@ impl Server {
                 );
             }
             PaneEvent::Bell => self.emit(&mut inner, Event::Bell { pane: id.into() }),
+            PaneEvent::Agent(agent) => {
+                let before = match &agent {
+                    Some(a) => inner.agents.insert(id.into(), a.clone()),
+                    None => inner.agents.remove(id),
+                };
+                let state = agent
+                    .as_ref()
+                    .map_or("cleared", |a| a.status.state.as_str());
+                if before.as_ref().map(|a| a.status.state.as_str()) != Some(state) {
+                    eprintln!("{id} agent: {state}");
+                }
+                if self.config.notifications
+                    && let Some(body) = notify::message(before.as_ref(), agent.as_ref())
+                {
+                    let place = inner
+                        .state
+                        .workspaces
+                        .iter()
+                        .find(|w| {
+                            w.tabs
+                                .iter()
+                                .any(|t| t.layout.panes().iter().any(|p| p.id == id))
+                        })
+                        .map_or(String::new(), |w| format!(" {}", w.name));
+                    let title = format!("m{place} · {id}");
+                    notify::send(self.config.notify_command.as_deref(), &title, &body);
+                }
+                self.emit(
+                    &mut inner,
+                    Event::Agent {
+                        pane: id.into(),
+                        agent,
+                    },
+                );
+            }
             PaneEvent::Exited { code, text } => {
                 eprintln!("{id} exited with {code:?}");
                 inner.panes.remove(id);
                 inner.titles.remove(id);
+                inner.agents.remove(id);
                 if inner.focused.as_deref() == Some(id) {
                     inner.focused = None;
                 }
@@ -458,7 +504,15 @@ impl Server {
                     .iter()
                     .map(|(id, h)| {
                         let title = inner.titles.get(id).cloned().unwrap_or_default();
-                        (id.clone(), PaneInfo { pid: h.pid, title })
+                        let agent = inner.agents.get(id).cloned();
+                        (
+                            id.clone(),
+                            PaneInfo {
+                                pid: h.pid,
+                                title,
+                                agent,
+                            },
+                        )
                     })
                     .collect();
                 Response::Ls {

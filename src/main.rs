@@ -1,10 +1,12 @@
 //! `m`: one binary that is the server, the CLI and the TUI.
 
+mod agent;
 mod claude;
 mod client;
 mod config;
 mod keys;
 mod model;
+mod notify;
 mod pane;
 mod paths;
 mod procinfo;
@@ -306,6 +308,17 @@ fn describe(event: &Event) -> String {
         Event::LayoutChanged => "layout changed".into(),
         Event::TitleChanged { pane, title } => format!("{pane} title: {title}"),
         Event::Bell { pane } => format!("{pane} bell"),
+        Event::Agent {
+            pane,
+            agent: Some(a),
+        } => {
+            let mut line = format!("{pane} {} {}", a.app, a.status.state);
+            for extra in [&a.status.kind, &a.status.msg].into_iter().flatten() {
+                line.push_str(&format!(" · {extra}"));
+            }
+            line
+        }
+        Event::Agent { pane, agent: None } => format!("{pane} agent cleared"),
     }
 }
 
@@ -326,13 +339,17 @@ fn print_layout(layout: &Layout, indent: usize, live: &BTreeMap<String, PaneInfo
     match layout {
         Layout::Pane(p) => {
             let what = p.command.as_ref().map_or("shell".into(), |c| c.join(" "));
+            let state = live.get(&p.id).and_then(|i| i.agent.as_ref());
+            let state = state
+                .map(|a| format!("  [{}]", a.status.state))
+                .unwrap_or_default();
             let title = live
                 .get(&p.id)
                 .map(|i| i.title.as_str())
                 .filter(|t| !t.is_empty());
             let title = title.map(|t| format!("  \"{t}\"")).unwrap_or_default();
             println!(
-                "{:indent$}{} {}  {}{title}",
+                "{:indent$}{} {}{state}  {}{title}",
                 "",
                 p.id,
                 what,

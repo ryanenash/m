@@ -14,7 +14,8 @@ Ubuntu 24.04 x86_64. Remove an entry once it has been checked for real.
 - **Socket location:** macOS has no `XDG_RUNTIME_DIR`, so the socket lands in `/tmp/m-<uid>/`. The path
   must stay under the ~104-byte `sun_path` limit.
 - **Login shell:** `CommandBuilder::new_default_prog` (zsh by default on macOS).
-- **Notifications** (milestone 4): not written yet.
+- **Notifications:** `osascript -e 'display notification …'` has never run. Its quoting of `"` and
+  `\` in agent messages is untested. macOS may also need Script Editor allowed to send notifications.
 - **The TUI in Mac terminals** (Terminal.app, iTerm2, Ghostty): keyboard enhancement, mouse, and
   Option as Alt (`M-x` arrives only if the terminal is set to send Option as Meta/Esc).
 - **Config path:** `~/.config/m/config.toml` on macOS too, not `~/Library/Application Support`.
@@ -25,8 +26,9 @@ Ubuntu 24.04 x86_64. Remove an entry once it has been checked for real.
   last one to resize wins, and the other clips its view. Only reasoned about.
 - **Claude panes started with `-c`/`--continue` or a bare `--resume`:** the session id can't be known,
   so a restore uses `--continue`. Unit-tested only.
-- **`claude` started by hand inside a shell pane:** restores as a shell. Milestone 4 (OSC 7501) can
-  detect it.
+- **`claude` started by hand inside a shell pane:** shown as `claude` once it reports via OSC 7501,
+  but a restore brings back only the shell. OSC 7501 carries no session id (its `id` names
+  subagents/tasks), so there is nothing to `--resume`.
 - **Claude `/clear` inside a pane:** starts a new session id, which `m` doesn't learn, so a restore
   resumes the old conversation.
 - **State file from a future version:** an unreadable `state.json` is moved to `state.json.bad` and the
@@ -66,4 +68,24 @@ bash and Claude Code (colours, zoom, scrollback, detach and reattach).
 - **Redraw cost:** every batch of input redraws the whole screen (ratatui diffs what it sends). Not
   measured with several busy panes.
 - **Long titles crowd the sidebar:** shells put user@host:path in the title, and it is simply cut off.
+
+## Agent state and notifications (milestone 4)
+
+Covered: the probe/reply format and ordering were read from Claude Code 2.1.322's own source. A real
+Claude in a pane went idle → working → done → working → blocked (question) and back to done after
+answering through the TUI. Notifications fired through `notify_command`. Unit tests cover the
+scanner (byte-at-a-time), the parser and the notification rules. An end-to-end test uses a stand-in
+agent that checks the probe reply byte for byte.
+
+- **Linux desktop notifications:** `notify-send` is wired up, but this box is headless (no D-Bus
+  session), so no notification has actually appeared on a desktop. A failure is logged once in
+  `server.log`.
+- **Other Claude Code versions:** the probe handshake is from 2.1.322. If a later version changes the
+  reply it accepts, panes silently stop reporting state (nothing breaks, the glyphs just go away).
+- **Subagent and background-task statuses** (reports with `id=`): stored and shown in `ls --json`, but
+  no real Claude run here produced one, and the TUI doesn't display them yet.
+- **`progress` and `title` fields:** parsed, never seen from real Claude, not shown.
+- **`CLAUDE_CODE_DISABLE_TERMINAL_TITLE`:** said to turn the reports off. Not tried.
+- **Notification noise:** every `working → done` notifies, including for the pane you are looking at.
+  No "don't notify for the focused pane" rule yet.
 

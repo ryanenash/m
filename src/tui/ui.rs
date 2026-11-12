@@ -81,6 +81,8 @@ pub struct SidebarRow {
     pub text: String,
     pub pane: Option<String>,
     pub workspace: bool,
+    /// The agent's reported state, for panes running one.
+    pub state: Option<String>,
 }
 
 pub struct Ui {
@@ -178,25 +180,53 @@ impl Ui {
                 text: w.name.clone(),
                 pane: None,
                 workspace: true,
+                state: None,
             });
             for t in &w.tabs {
                 for p in t.layout.panes() {
-                    let what = match &p.command {
-                        Some(cmd) => crate::model::program_name(cmd),
-                        None => "shell".into(),
-                    };
-                    let title = self.live.get(&p.id).map(|i| i.title.as_str()).unwrap_or("");
+                    let what = self.label(p);
+                    let info = self.live.get(&p.id);
+                    let title = info.map(|i| i.title.as_str()).unwrap_or("");
                     let bell = if self.bells.contains(&p.id) { "! " } else { "" };
                     let text = format!("{bell}{} {what} {title}", p.id);
                     rows.push(SidebarRow {
                         text,
                         pane: Some(p.id.clone()),
                         workspace: false,
+                        state: info
+                            .and_then(|i| i.agent.as_ref())
+                            .map(|a| a.status.state.clone()),
                     });
                 }
             }
         }
         rows
+    }
+
+    /// What runs in a pane: the agent if one reports itself (even if started by hand in a
+    /// shell), else the command, else "shell".
+    pub fn label(&self, p: &crate::model::PaneSpec) -> String {
+        if let Some(a) = self.live.get(&p.id).and_then(|i| i.agent.as_ref()) {
+            return a.app.strip_suffix("-code").unwrap_or(&a.app).to_owned();
+        }
+        match &p.command {
+            Some(cmd) => crate::model::program_name(cmd),
+            None => "shell".into(),
+        }
+    }
+
+    /// Panes whose agent is waiting for an answer, other than the one in front of you.
+    pub fn blocked(&self) -> Vec<&str> {
+        self.live
+            .iter()
+            .filter(|(id, i)| {
+                Some(id.as_str()) != self.focus.as_deref()
+                    && i.agent
+                        .as_ref()
+                        .is_some_and(|a| a.status.state == "blocked")
+            })
+            .map(|(id, _)| id.as_str())
+            .collect()
     }
 
     /// Lay out the screen for the current size and focus.
@@ -338,6 +368,10 @@ impl Ui {
             Response::Event(Event::LayoutChanged) => vec![Request::Ls],
             Response::Event(Event::TitleChanged { pane, title }) => {
                 self.live.entry(pane).or_default().title = title;
+                vec![]
+            }
+            Response::Event(Event::Agent { pane, agent }) => {
+                self.live.entry(pane).or_default().agent = agent;
                 vec![]
             }
             Response::Event(Event::Bell { pane }) => {

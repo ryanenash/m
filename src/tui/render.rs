@@ -63,8 +63,18 @@ fn sidebar(f: &mut Frame, ui: &Ui, area: Rect) {
                 (Some(p), _) if Some(p) == ui.focus.as_ref() => selected(),
                 _ => Style::new(),
             };
-            let indent = if row.workspace { "" } else { "  " };
-            Line::styled(format!("{indent}{}", row.text), style)
+            if row.workspace {
+                return Line::styled(row.text, style);
+            }
+            let (glyph, glyph_style) = match row.state.as_deref() {
+                Some(state) => state_glyph(state),
+                None => (" ", Style::new()),
+            };
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(glyph, glyph_style),
+                Span::styled(format!(" {}", row.text), style),
+            ])
         })
         .collect();
     f.render_widget(Paragraph::new(lines), area);
@@ -108,12 +118,19 @@ fn pane(f: &mut Frame, ui: &Ui, id: &str, area: Rect) {
     let focused = ui.focus.as_deref() == Some(id);
     let screen = ui.screens.get(id);
     let spec = ui.state.panes().find(|p| p.id == id);
-    let what = spec
-        .and_then(|p| p.command.as_deref())
-        .map_or("shell".into(), crate::model::program_name);
-    let title = ui.live.get(id).map(|i| i.title.as_str()).unwrap_or("");
+    let what = spec.map_or("shell".into(), |p| ui.label(p));
+    let info = ui.live.get(id);
+    let title = info.map(|i| i.title.as_str()).unwrap_or("");
     // Flags before the title: titles are long and get cut off at the right edge.
     let mut head = format!(" {id} {what}");
+    if let Some(a) = info.and_then(|i| i.agent.as_ref()) {
+        head.push_str(&format!(" · {}", a.status.state));
+        if a.status.state == "blocked"
+            && let Some(why) = a.status.msg.as_ref().or(a.status.kind.as_ref())
+        {
+            head.push_str(&format!(": {why}"));
+        }
+    }
     if let Some(s) = screen.filter(|s| s.scrolled > 0) {
         head.push_str(&format!(" · scrolled {} up", s.scrolled));
     }
@@ -217,12 +234,29 @@ fn status(f: &mut Frame, ui: &Ui, area: Rect) {
             " scrollback: ↑↓ jk, PgUp PgDn, g top, q back to live".into(),
             selected(),
         ),
-        Mode::Normal | Mode::Help => match &ui.message {
-            Some(m) => (format!(" {m}"), Style::new().add_modifier(Modifier::BOLD)),
-            None => (format!(" m · {prefix} ? for help"), dim()),
+        Mode::Normal | Mode::Help => match (&ui.message, ui.blocked()) {
+            (Some(m), _) => (format!(" {m}"), Style::new().add_modifier(Modifier::BOLD)),
+            (None, blocked) if !blocked.is_empty() => (
+                format!(" waiting for you: {}", blocked.join(" ")),
+                state_glyph("blocked").1.add_modifier(Modifier::REVERSED),
+            ),
+            (None, _) => (format!(" m · {prefix} ? for help"), dim()),
         },
     };
     f.render_widget(Paragraph::new(text).style(style), area);
+}
+
+/// A one-cell marker for an agent's state. Palette colours, so the user's theme applies.
+fn state_glyph(state: &str) -> (&'static str, Style) {
+    let color = |i| Style::new().fg(Color::Indexed(i));
+    match state {
+        "working" => ("◐", color(3)),
+        "blocked" => ("●", color(1).add_modifier(Modifier::BOLD)),
+        "done" => ("✓", color(2)),
+        "error" => ("✗", color(1)),
+        "idle" => ("·", dim()),
+        _ => ("?", dim()),
+    }
 }
 
 fn help(f: &mut Frame) {
@@ -300,6 +334,20 @@ mod tests {
         screen_text(&mut ui, "p1", &["$ echo hi", "hi", "$"]);
         screen_text(&mut ui, "p2", &["top - 10:00"]);
         ui.live.get_mut("p3").unwrap().title = "✳ Claude Code".into();
+        let agent = |state: &str, msg: Option<&str>| {
+            Some(crate::agent::Agent {
+                app: "claude-code".into(),
+                status: crate::agent::Status {
+                    state: state.into(),
+                    msg: msg.map(String::from),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        ui.live.get_mut("p3").unwrap().agent = agent("blocked", Some("allow Bash: cargo test?"));
+        ui.live.get_mut("p4").unwrap().agent = agent("working", None);
+        ui.live.get_mut("p5").unwrap().agent = agent("done", None);
         insta::assert_snapshot!(render(&ui));
     }
 

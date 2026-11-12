@@ -4,6 +4,7 @@
 //! screen, and everything else talks to it through a channel. Two helper threads feed that
 //! channel: one reads PTY output, one waits for the process to exit.
 
+use crate::agent::{self, Agent, Report};
 use crate::keys::KeySpec;
 use crate::protocol::Response;
 use crate::screen::{GhosttyScreen, Screen, ScreenEvent};
@@ -45,6 +46,8 @@ pub enum PaneMsg {
 /// What a pane tells the server about itself.
 pub enum PaneEvent {
     Title(String),
+    /// The agent in the pane reported a new state (None: it cleared its state).
+    Agent(Option<Agent>),
     Bell,
     /// The process ended. `text` is the final scrollback and screen.
     Exited {
@@ -178,6 +181,8 @@ fn run(
     let mut frame_due: Option<Instant> = None;
     let mut full_due = false;
     let mut eof = false;
+    let mut scanner = agent::Scanner::default();
+    let mut agent: Option<Agent> = None;
     // Set once the process has exited: its code, and when to stop waiting for output.
     let mut exited: Option<(Option<i32>, Instant)> = None;
 
@@ -219,7 +224,26 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match msg {
-            PaneMsg::Output(bytes) => screen.feed(&bytes),
+            PaneMsg::Output(bytes) => {
+                // Feed up to each OSC 7501, then act on it, so a probe reply lands in order.
+                let mut start = 0;
+                for (end, payload) in scanner.scan(&bytes) {
+                    screen.feed(&bytes[start..end]);
+                    start = end;
+                    match agent::parse(&payload) {
+                        Some(Report::Probe) => {
+                            let _ = writer.borrow_mut().write_all(agent::PROBE_REPLY);
+                        }
+                        Some(report) => {
+                            if agent::apply(&mut agent, report) {
+                                notify(PaneEvent::Agent(agent.clone()));
+                            }
+                        }
+                        None => eprintln!("{id}: unreadable OSC 7501: {payload:?}"),
+                    }
+                }
+                screen.feed(&bytes[start..]);
+            }
             PaneMsg::Eof => eof = true,
             // Typing into a pane jumps its view back to the live screen, as in Ghostty.
             PaneMsg::Input(bytes) => {

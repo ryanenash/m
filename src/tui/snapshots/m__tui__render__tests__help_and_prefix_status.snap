@@ -3,12 +3,12 @@ source: src/tui/render.rs
 expression: render(&ui)
 ---
 "proj                        │ 1 shell  2 shell                                                 proj "
-"  p1 shell                  │ p1 shell                          │ p2 shell                          "
-"  p2 shell                  │                                   │                                   "
-"  p3 shell                  │                                   │                                   "
-"  p4 shell                  │                                   │                                   "
+"   p1 shell                 │ p1 shell                          │ p2 shell                          "
+"   p2 shell                 │                                   │                                   "
+"   p3 shell                 │                                   │                                   "
+"   p4 shell                 │                                   │                                   "
 "other                       │                                   │                                   "
-"  p5 shell              ┌ after the prefix key ────────────────────────────┐                        "
+"   p5 shell             ┌ after the prefix key ────────────────────────────┐                        "
 "                        │ c            new tab                             │                        "
 "                        │ % |          split side by side                  │                        "
 "                        │ " -          split stacked                       │                        "

@@ -3,6 +3,7 @@
 //! Every client (the CLI, the TUI, later the Mac app, and agents) speaks this, so it stays
 //! plain JSON that is easy to drive by hand with `socat`.
 
+use crate::agent::Agent;
 use crate::keys::KeySpec;
 use crate::model::State;
 use serde::{Deserialize, Serialize};
@@ -128,9 +129,12 @@ pub enum Response {
 pub struct PaneInfo {
     pub pid: Option<u32>,
     pub title: String,
+    /// What the agent in the pane last reported about itself, if it reports (OSC 7501).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
 }
 
-/// Things that happen without a client asking, for `m events`. Agent state joins in milestone 4.
+/// Things that happen without a client asking, for `m events`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -150,6 +154,11 @@ pub enum Event {
     },
     Bell {
         pane: String,
+    },
+    /// An agent reported a new state; None when it cleared it.
+    Agent {
+        pane: String,
+        agent: Option<Agent>,
     },
 }
 

@@ -45,6 +45,7 @@ impl Env {
                 ),
             )
             .env("SHELL", "/bin/sh")
+            .env("M_CONFIG", self.dir.join("config.toml"))
             .output()
             .unwrap()
     }
@@ -86,7 +87,9 @@ impl Drop for Env {
         {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if std::env::var_os("M_KEEP").is_none() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -460,4 +463,76 @@ fn tui_types_splits_and_detaches_leaving_panes_running() {
         matches!(tui.child.try_wait(), Ok(Some(_)))
     });
     assert_eq!(pane_ids(&env.state()).len(), 2, "panes outlive the TUI");
+}
+
+#[test]
+fn agent_state_from_osc_7501_with_notifications() {
+    let env = Env::new("agent");
+    let notified = env.dir.join("notified.log");
+    std::fs::write(
+        env.dir.join("config.toml"),
+        format!(
+            "notify_command = [\"sh\", \"-c\", \"echo \\\"$1 | $2\\\" >> {}\", \"notify\"]\n",
+            notified.display()
+        ),
+    )
+    .unwrap();
+    // A stand-in agent: probe, check the exact reply, then report states as Claude does.
+    let script = r#"
+        stty raw -echo
+        printf '\033]7501;?\007'
+        reply=$(dd bs=1 count=9 2>/dev/null | od -An -c | tr -d ' \n')
+        stty sane
+        [ "$reply" = '033]7501;?\a' ] && echo probe-ok || echo "probe-bad:$reply"
+        printf '\033]7501;state=working:app=claude-code\007'
+        sleep 0.3
+        printf '\033]7501;state=blocked:app=claude-code:kind=permission:msg=%s\007' "$(printf 'allow rm?' | base64)"
+        sleep 600
+    "#;
+    let (mut s, mut r) = env.connect();
+    s.write_all(b"{\"type\":\"events\"}\n").unwrap();
+    let mut next = || {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    assert_eq!(next()["type"], "ok");
+    let work = env.dir.join("work");
+    let p = env
+        .m(&[
+            "new",
+            "-c",
+            work.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .trim()
+        .to_owned();
+
+    let mut states = vec![];
+    while states.len() < 2 {
+        let msg = next();
+        if msg["event"] == "agent" {
+            assert_eq!(msg["pane"], p.as_str());
+            states.push(msg["agent"].clone());
+        }
+    }
+    assert_eq!(states[0]["state"], "working");
+    assert_eq!(
+        (
+            states[1]["state"].as_str(),
+            states[1]["kind"].as_str(),
+            states[1]["msg"].as_str()
+        ),
+        (Some("blocked"), Some("permission"), Some("allow rm?"))
+    );
+    wait_until("probe answered in order", || {
+        env.m(&["capture", &p]).contains("probe-ok")
+    });
+    assert_eq!(env.state()["panes"][&p]["agent"]["state"], "blocked");
+    wait_until("notification", || {
+        std::fs::read_to_string(&notified).is_ok_and(|n| n.contains(" · p1 | needs you: allow rm?"))
+    });
 }
