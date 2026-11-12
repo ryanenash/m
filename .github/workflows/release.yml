@@ -1,0 +1,69 @@
+name: Release
+
+# Push a tag like v0.1.0 to build `m` for each platform and publish a GitHub Release with the
+# binaries and a SHA256SUMS file. Asset names carry no version, so
+# releases/latest/download/m-<target>.tar.gz is a stable install URL.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-built on Apple silicon: rustc and Zig both target Intel Macs natively.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # Ghostty, which libghostty-vt is built from, requires Zig 0.17 at the pinned revision.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: cargo build --release --locked --target "$TARGET"
+      # A cross-built binary can't run here; the others prove they start.
+      - if: matrix.target != 'x86_64-apple-darwin'
+        run: '"target/$TARGET/release/m" --version'
+      - name: Package
+        run: tar -czf "m-$TARGET.tar.gz" -C "target/$TARGET/release" m
+      - uses: actions/upload-artifact@v7
+        with:
+          name: m-${{ matrix.target }}
+          path: m-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: m-*
+          merge-multiple: true
+      - name: Checksums
+        run: sha256sum m-*.tar.gz > SHA256SUMS
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            m-*.tar.gz
+            SHA256SUMS
+          generate_release_notes: true
