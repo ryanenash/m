@@ -106,8 +106,12 @@ impl GhosttyScreen {
         }
         ev.set_mods(mods);
         let mut out = vec![];
+        // On macOS the encoder treats Alt as Option (compose a character), and reading the
+        // terminal's modes resets that each time. Our Alt already means Meta: the client's
+        // terminal did any Option composing before the key reached us.
         self.keys
             .set_options_from_terminal(&self.term)
+            .set_macos_option_as_alt(key::OptionAsAlt::True)
             .encode_to_vec(&ev, &mut out)?;
         Ok(out)
     }
