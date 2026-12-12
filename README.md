@@ -8,7 +8,7 @@ a sidebar that tells you which agent is working, which is done and which is **wa
 It notifies you when one needs an answer. Agents can drive it too: one Claude can start others,
 run commands beside itself and wait for results.
 
-<!-- Recording: add a vhs/asciinema capture of the TUI here (sidebar, split, a blocked agent). -->
+![m running four Claude Code sessions: one blocks on a permission, gets approved, and all four finish](docs/demo.gif)
 
 A sketch of the TUI, with three agents and a shell:
 
